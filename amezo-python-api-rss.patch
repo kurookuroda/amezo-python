@@ -1,0 +1,739 @@
+# amezo-python 読み取り専用API/RSS パッチ
+# 前提: HEAD 59b1d01 (パッチ2つ適用済み)
+# 使い方: git apply amezo-python-api-rss.patch
+# 内容: api.py 新設、全体用RSS 2本、設定 API_ENABLED/RSS_ENABLED/RSS_INTERVAL、テスト追加
+diff --git a/.gitignore b/.gitignore
+index cec9106..a3d1d02 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -11,3 +11,6 @@ keys.txt
+ *.lock
+ *.tmp*
+ __pycache__/
++rss.xml
++updates.xml
++.rss.lock
+diff --git a/README.md b/README.md
+index f053d26..6d8f67e 100644
+--- a/README.md
++++ b/README.md
+@@ -14,6 +14,8 @@ Origin/Referer の検証は、コメントアウトで無効になっている
+ | `amezo.py` (`/amezo.cgi`) | 投稿の受付、スレッドファイルの更新、板の `index.html` の再生成 |
+ | `admin.py` (`/admin.cgi`) | 管理画面。レスの削除、スレッドの非表示と復元、鍵つきスレッドの鍵の管理 |
+ | `jump.py` (`/jump.cgi`) | 署名つき中継ページ。投稿の URL は、まずここを表示して、押したときだけ移動する |
++| `api.py` (`/api.cgi`) | 読み取り専用 JSON API。板一覧・スレッド一覧・レス取得 (差分 `since` 対応)。鍵つきスレッドの本文は出さない |
++| `rss.xml` / `updates.xml` | 全板の新着スレッド / 更新スレッドの RSS (各最大50件)。投稿時に間隔判定して生成する |
+ | `archive.py` | 過去ログ (`o数字.html`) を gzip 圧縮するコマンドラインツール (CGI ではない) |
+ | `config.ini` (任意) | 設定ファイル。書式は `config.sample.ini` 参照。実行されない形式で、検査を通った値だけが効く |
+ | `run.sh` | トンネルなしでローカル起動するスクリプト (`setup_expose.py --no-tunnel`) |
+@@ -49,15 +51,15 @@ Origin/Referer の検証は、コメントアウトで無効になっている
+ ## 3. サーバー (`setup_expose.py`)
+ 
+ **起動時の準備**
+-- `amezo.py`、`dai.py`、`admin.py`、`jump.py` に実行権限を付けます。
++- `amezo.py`、`dai.py`、`admin.py`、`jump.py`、`api.py` に実行権限を付けます。
+ - `blist.txt` の各板のフォルダを作成し、`index.html` が無ければ転送ページを置きます。転送先は `../amezo.cgi?folder=板名` です。
+ - 起動前に `flock` が使えるか確かめます (使えないファイルシステムでは、投稿の排他制御が壊れるため)。起動後は、許可リストが効いているかを自分で HTTP で確かめて表示します (自己チェック)。
+ - `cloudflared` でトンネルを張り、公開 URL を表示します。`--no-tunnel` を付けると張りません (ローカル用。`run.sh` はこちら)。他に `--port N`、`--make-hash パスワード` (delpass.txt を作って終了)、`--verbose` があります。
+ 
+ **リクエストの振り分け**
+-- `/amezo.cgi`、`/amezo.py`、`/dai.cgi`、`/admin.cgi`、`/jump.cgi` などは、CGI として実行します。実行できるのは `ALLOWED_CGI` の4つだけです。環境変数 (`REQUEST_METHOD`、`QUERY_STRING`、`REMOTE_ADDR`、`HTTP_*` など) を渡し、標準入力に POST を渡して、30 秒で打ち切ります。POST は 64KB を超えると 413 を返します。
++- `/amezo.cgi`、`/amezo.py`、`/dai.cgi`、`/admin.cgi`、`/jump.cgi` などは、CGI として実行します。実行できるのは `ALLOWED_CGI` の5つだけです。環境変数 (`REQUEST_METHOD`、`QUERY_STRING`、`REMOTE_ADDR`、`HTTP_*` など) を渡し、標準入力に POST を渡して、30 秒で打ち切ります。POST は 64KB を超えると 413 を返します。
+ - パスが空、`//` を含む、`%`・バックスラッシュ・NUL・`..`・ドット区間を含む、絶対形式 (`http://…`) のものは、振り分けの前に **400** で断ります。
+-- それ以外は**許可リスト方式の静的配信**です。許可するのは、`/`、`/index.html`、`/style.css`、`/hide.js`、`/ad.html`、`blist.txt` にある板の `index.html`、`index数字.html`、`数字.html`、過去ログの `o数字.html` と `kako.html` だけです。`delpass.txt` や `x〜.html`、ソースファイル、`o数字.html.gz` の直接指定は 404 を返し、ディレクトリの一覧も出しません。
++- それ以外は**許可リスト方式の静的配信**です。許可するのは、`/`、`/index.html`、`/style.css`、`/hide.js`、`/ad.html`、`/rss.xml`、`/updates.xml`、`blist.txt` にある板の `index.html`、`index数字.html`、`数字.html`、過去ログの `o数字.html` と `kako.html` だけです。`delpass.txt` や `x〜.html`、ソースファイル、`o数字.html.gz` の直接指定は 404 を返し、ディレクトリの一覧も出しません。
+ - **圧縮された過去ログ**: `o数字.html.gz` だけが残っている (または平文と更新日時が同じ) ときは、`o数字.html` の URL で gz から配信します。ブラウザが gzip 対応なら圧縮したまま送り (`Content-Encoding: gzip`)、そうでなければサーバー側で伸長して送ります。平文の更新日時が gz と違えば、平文を配信します。
+ 
+ ## 4. 画面の構成
+@@ -124,7 +126,7 @@ Origin/Referer の検証は、コメントアウトで無効になっている
+ 
+ ## 10. 使い始める手順
+ 
+-1. `blist.txt`、`header.html`、`style.css`、`index.html`、`dai.py`、`amezo.py`、`admin.py`、`jump.py`、`archive.py`、`setup_expose.py` を置きます。
++1. `blist.txt`、`header.html`、`style.css`、`index.html`、`dai.py`、`amezo.py`、`admin.py`、`jump.py`、`api.py`、`archive.py`、`setup_expose.py` を置きます。
+ 2. 管理用パスワードを作り、`delpass.txt` に保存します (`python3 setup_expose.py --make-hash パスワード` でも作れます)。
+ 3. 設定を変えたいときは、`config.sample.ini` を `config.ini` にコピーして編集します (無くても動きます)。
+ 4. `setup_expose.py` を起動し、表示された URL の `/` を開きます。トンネルなしのローカル確認は `./run.sh` です。
+@@ -137,4 +139,5 @@ Origin/Referer の検証は、コメントアウトで無効になっている
+ - `python3 tests/config_test.py`: `config.ini` が設定値に効くこと
+ - `python3 tests/archive_test.py`: 過去ログ圧縮の段階1/2、restore、壊れた gz の扱い
+ - `python3 tests/port_test.py`: サーバーを立てて、投稿・中継・鍵つき・管理・gz 配信を通しで確認
++- `python3 tests/api_test.py`: JSON API と RSS 2本を通しで確認
+ - `node tests/hide_test.js`: `hide.js` のテスト (jsdom が必要)
+diff --git a/amezo.py b/amezo.py
+index a70e2de..28506b8 100644
+--- a/amezo.py
++++ b/amezo.py
+@@ -16,6 +16,8 @@ import base64
+ import socket
+ import ipaddress
+ import gzip as gzip_module
++import json
++from email.utils import format_datetime
+ from datetime import datetime, timedelta, timezone
+ 
+ # スクリプトのあるディレクトリに固定
+@@ -49,6 +51,9 @@ GLOBAL_WINDOW = 180        # 同じ IP の新規スレッド作成の間隔 (秒
+ MAX_THREADS = 200          # この数を超えた古いスレッドは o数字.html に退避 (0 なら退避しない)
+ JUMP_ENABLED = True        # 投稿の URL を、署名つきの中継ページ (jump.cgi) 経由のリンクにする
+ ARCHIVE_QUIET_SECONDS = 600  # 過去ログの圧縮 (archive.py): 最後の書き込みからこの秒数は触らない
++API_ENABLED = True         # 読み取り専用 JSON API (api.py)
++RSS_ENABLED = True         # 全体用 RSS (rss.xml / updates.xml) の生成
++RSS_INTERVAL = 300         # 全体用 RSS を作り直す最短間隔 (秒)。投稿時に判定する
+ KAKO_FILE = 'kako.html'    # 退避したスレッド(過去ログ)の一覧ページ
+ KAKO_LIST = 'kako.txt'     # 退避したスレッドの題名の一覧。1行: o数字.html<>題名 (古い順に追記)
+ KAKO_SEP = '<>'            # 題名は < と > をエスケープ済みなので、<> は題名に現れない
+@@ -130,6 +135,9 @@ def config_schema():
+         'TRUSTED_PROXIES': ('ips', ['127.0.0.1', '::1'], 0, 16),
+         'JUMP_ENABLED': ('bool', True, 0, 1),
+         'ARCHIVE_QUIET_SECONDS': ('int', 600, 0, 604800),
++        'API_ENABLED': ('bool', True, 0, 1),
++        'RSS_ENABLED': ('bool', True, 0, 1),
++        'RSS_INTERVAL': ('int', 300, 0, 86400),
+     }
+ 
+ 
+@@ -1488,6 +1496,276 @@ def regen_index(folder, page=1, reload_flag=False, use_cache=True):
+ # メインロジック
+ # =========================================================================
+ 
++# ---- 読み取り専用 API / RSS ---------------------------------------------------
++# 保存形式は変えない。スレッドファイル (HTML テキスト) を解析して JSON / RSS で出す。
++# 非表示スレッド (x数字.html)・秘密鍵・keys.txt・delpass.txt は出さない。
++# 鍵つきスレッドは題名とレス数だけ出し、本文は出さない。
++RSS_NEW_FILE = 'rss.xml'
++RSS_UPDATES_FILE = 'updates.xml'
++RSS_MAX_ITEMS = 50
++API_LIST_MAX = 200
++
++_RES_RE = re.compile(
++    r'<dl><dt>(\d+)(?:<font size=\+2[^>]*>.*?</font>)?投稿者：'
++    r'<font color=forestgreen><b>(.*?) </b></font>'
++    r'<font size=-1 class="meta" data-id="([^"]*)"(?: data-trip="([^"]*)")?>'
++    r'　投稿日：([^<]*?) ID:([^<]*?)</font><br><dd>(.*?) </dl>')
++_DATE_RE = re.compile(r'(\d{4})年(\d{2})月(\d{2})日\(.\)(\d{2})時(\d{2})分(\d{2})秒')
++
++
++def _plain_text(html_text):
++    s = re.sub(r'<br\s*/?>', '\n', html_text)
++    s = re.sub(r'<[^>]*>', '', s)
++    return html.unescape(s)
++
++
++def parse_res_line(line):
++    m = _RES_RE.search(line)
++    if not m:
++        return None
++    num, name_html, data_id, trip, date_str, post_id, body_html = m.groups()
++    name = _plain_text(name_html).strip()
++    cap = name.endswith(CAP_MARK)
++    if cap:
++        name = name[:-len(CAP_MARK)]
++    if TRIP_MARK in name:
++        name, _, name_trip = name.partition(TRIP_MARK)
++        trip = trip or name_trip
++    date_iso = None
++    dm = _DATE_RE.search(date_str)
++    if dm:
++        try:
++            dt = datetime(*(int(x) for x in dm.groups()), tzinfo=JST)
++            date_iso = dt.isoformat()
++        except ValueError:
++            pass
++    return {
++        'num': int(num),
++        'name': name,
++        'trip': trip or None,
++        'cap': cap,
++        'id': post_id or data_id or None,
++        'date': date_str,
++        'date_iso': date_iso,
++        'body_html': body_html,
++        'body_text': _plain_text(body_html),
++    }
++
++
++def boards_list():
++    boards = []
++    try:
++        with open('./blist.txt', 'r', encoding='utf-8') as f:
++            for line in f:
++                line = line.rstrip('\r\n')
++                if not line:
++                    continue
++                parts = line.split(',')
++                folder = parts[0]
++                if not folder:
++                    continue
++                color = parts[1] if len(parts) > 1 else ''
++                color = color.split('!')[0].rstrip('*')
++                title = parts[2] if len(parts) > 2 else folder
++                title = title.replace('#c#', ',')
++                m = re.search(r'alt="([^"]+)', title)
++                title = m.group(1) if m else _plain_text(title).strip()
++                boards.append({'folder': folder, 'color': color, 'title': title or folder})
++    except OSError:
++        pass
++    return boards
++
++
++def _thread_summary(folder, file_name, mtime, archived=False):
++    res = file_name[1:-5] if archived else file_name[:-5]
++    path = archived_path(folder, file_name) if archived else f'./{folder}/{file_name}'
++    title = _plain_text(read_thread_title(path)).strip() if path else ''
++    count = None
++    last_num = None
++    if not archived:
++        excerpt = read_thread_excerpt(path)
++        if excerpt is not None:
++            _first, last_lines, reply_count = excerpt
++            count = reply_count + 1   # 先頭行の1番を含む
++            if last_lines:
++                m = re.search(r'<dt>(\d+)', last_lines[-1])
++                if m:
++                    last_num = int(m.group(1))
++    return {
++        'board': folder,
++        'thread': res,
++        'title': title,
++        'count': count,
++        'last_num': last_num,
++        'locked': thread_is_locked(folder, res),
++        'archived': archived,
++        'updated': int(mtime) if mtime else None,
++        'url': f'/{folder}/{file_name}',
++    }
++
++
++def api_thread_list(folder, limit=50, include_archived=False):
++    limit = max(1, min(int(limit), API_LIST_MAX))
++    files, old_names = scan_threads(folder, want_old=include_archived)
++    out = [_thread_summary(folder, name, int(ts)) for ts, name in files[:limit]]
++    if include_archived and len(out) < limit:
++        for name in old_names[:limit - len(out)]:
++            out.append(_thread_summary(folder, name, 0, archived=True))
++    return out
++
++
++def api_thread_posts(folder, res, since=0):
++    if not re.fullmatch(r'\d+', res or ''):
++        return None, None
++    live = f'./{folder}/{res}.html'
++    if os.path.exists(live):
++        summary = _thread_summary(folder, f'{res}.html', os.path.getmtime(live))
++        path = live
++        opener = lambda p: open(p, 'r', encoding='utf-8')
++    else:
++        archived = archived_path(folder, f'o{res}.html')
++        if not archived:
++            return None, None
++        summary = _thread_summary(folder, f'o{res}.html', 0, archived=True)
++        path = archived
++        if path.endswith('.gz'):
++            opener = lambda p: gzip_module.open(p, 'rt', encoding='utf-8')
++        else:
++            opener = lambda p: open(p, 'r', encoding='utf-8')
++    if summary['locked']:
++        return summary, None
++    posts = []
++    try:
++        with opener(path) as rf:
++            for line in rf:
++                if line.startswith('<form'):
++                    break
++                post = parse_res_line(line)
++                if post and post['num'] > since:
++                    posts.append(post)
++    except OSError:
++        return None, None
++    if summary['count'] is None and since == 0:
++        summary['count'] = len(posts)
++    if posts:
++        summary['last_num'] = posts[-1]['num']
++    return summary, posts
++
++
++def _xml_escape(s):
++    return (s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
++             .replace('"', '&quot;').replace("'", '&apos;'))
++
++
++def _rss_document(channel_title, channel_desc, items):
++    ttl = max(1, RSS_INTERVAL // 60) if RSS_INTERVAL > 0 else 5
++    parts = ['<?xml version="1.0" encoding="UTF-8"?>',
++             '<rss version="2.0"><channel>',
++             f'<title>{_xml_escape(channel_title)}</title>',
++             f'<link>{_xml_escape(URLBASE)}</link>',
++             f'<description>{_xml_escape(channel_desc)}</description>',
++             '<language>ja</language>',
++             f'<ttl>{ttl}</ttl>']
++    for it in items:
++        parts.append('<item>'
++                     f'<title>{_xml_escape(it["title"])}</title>'
++                     f'<link>{_xml_escape(it["link"])}</link>'
++                     f'<guid isPermaLink="true">{_xml_escape(it["link"])}</guid>'
++                     f'<category>{_xml_escape(it["category"])}</category>'
++                     f'<pubDate>{it["pubdate"]}</pubDate>'
++                     '</item>')
++    parts.append('</channel></rss>')
++    return '\n'.join(parts) + '\n'
++
++
++def _res_created_dt(res):
++    if not re.fullmatch(r'\d{12}', res or ''):
++        return None
++    try:
++        return datetime(2000 + int(res[0:2]), int(res[2:4]), int(res[4:6]),
++                        int(res[6:8]), int(res[8:10]), int(res[10:12]), tzinfo=JST)
++    except ValueError:
++        return None
++
++
++def _write_atomic(path, text):
++    tmp_path = f'{path}.tmp{os.getpid()}'
++    try:
++        with open(tmp_path, 'w', encoding='utf-8', newline='') as W:
++            W.write(text)
++        os.chmod(tmp_path, 0o644)
++        os.replace(tmp_path, path)
++        return True
++    except OSError:
++        try:
++            os.unlink(tmp_path)
++        except OSError:
++            pass
++        return False
++
++
++def refresh_feeds():
++    if not RSS_ENABLED:
++        return False
++    try:
++        summaries = []
++        for board in boards_list():
++            files, _old = scan_threads(board['folder'], want_old=False)
++            for ts, name in files:
++                s = _thread_summary(board['folder'], name, int(ts))
++                s['board_title'] = board['title']
++                summaries.append(s)
++        base = URLBASE if URLBASE.endswith('/') else URLBASE + '/'
++
++        def link_of(s):
++            return base + s['url'].lstrip('/')
++
++        by_created = sorted(summaries, key=lambda s: s['thread'], reverse=True)[:RSS_MAX_ITEMS]
++        new_items = []
++        for s in by_created:
++            dt = _res_created_dt(s['thread']) or datetime.fromtimestamp(s['updated'] or 0, JST)
++            new_items.append({'title': s['title'], 'link': link_of(s),
++                              'category': s['board_title'],
++                              'pubdate': format_datetime(dt.astimezone(timezone.utc))})
++        by_updated = sorted(summaries, key=lambda s: s['updated'] or 0, reverse=True)[:RSS_MAX_ITEMS]
++        upd_items = []
++        for s in by_updated:
++            title = f'【{s["last_num"]}番】{s["title"]}' if s['last_num'] else s['title']
++            dt = datetime.fromtimestamp(s['updated'] or 0, JST)
++            upd_items.append({'title': title, 'link': link_of(s),
++                              'category': s['board_title'],
++                              'pubdate': format_datetime(dt.astimezone(timezone.utc))})
++        ok1 = _write_atomic(RSS_NEW_FILE, _rss_document(
++            f'{AMEZO}｜全板の新着スレッド',
++            f'全板の新着スレッドを作成順に最大{RSS_MAX_ITEMS}件配信します。', new_items))
++        ok2 = _write_atomic(RSS_UPDATES_FILE, _rss_document(
++            f'{AMEZO}｜全板のスレ更新',
++            f'全板でレスが付いたスレを更新順に最大{RSS_MAX_ITEMS}件配信します。', upd_items))
++        return ok1 and ok2
++    except Exception:
++        return False
++
++
++def maybe_refresh_feeds():
++    if not RSS_ENABLED:
++        return False
++    try:
++        if RSS_INTERVAL > 0 and os.path.exists(RSS_NEW_FILE):
++            if time.time() - os.path.getmtime(RSS_NEW_FILE) < RSS_INTERVAL:
++                return False
++        with open('.rss.lock', 'a+') as lock:
++            try:
++                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++            except OSError:
++                return False
++            if RSS_INTERVAL > 0 and os.path.exists(RSS_NEW_FILE):
++                if time.time() - os.path.getmtime(RSS_NEW_FILE) < RSS_INTERVAL:
++                    return False
++            return refresh_feeds()
++    except Exception:
++        return False
++
++
+ def main():
+     if len(sys.argv) > 1 and sys.argv[1] == '--make-hash':
+         if len(sys.argv) < 3:
+@@ -1790,6 +2068,8 @@ def main():
+         touch_lasttime(folder)
+ 
+     index_name, _ = regen_index(folder, page, reload_flag)
++    if page == 1 and not reload_flag:
++        maybe_refresh_feeds()   # 全体用 RSS (間隔判定つき。失敗しても投稿は止めない)
+     redirect(folder, index_name)
+ 
+ 
+diff --git a/api.py b/api.py
+new file mode 100755
+index 0000000..f97d667
+--- /dev/null
++++ b/api.py
+@@ -0,0 +1,114 @@
++# -*- coding: utf-8 -*-
++#
++# api.py - 読み取り専用 JSON API
++#
++#   GET /api.cgi?boards
++#   GET /api.cgi?board=main[&limit=50][&archived=1]
++#   GET /api.cgi?board=main&thread=261220204922[&since=50]
++#
++# 応答は JSON の封筒 {"ok": true, ...} / {"ok": false, "error": "..."}。
++# 非表示スレッド・秘密鍵・keys.txt・delpass.txt は出さない。
++# 鍵つきスレッドは題名とレス数だけ出し、本文は出さない (403)。
++# config.ini の API_ENABLED = false で無効化できる (404)。
++
++import hashlib
++import json
++import os
++import sys
++import urllib.parse
++
++import amezo
++
++
++def send(status, payload, etag=None):
++    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
++    out = sys.stdout.buffer
++    out.write(f'Status: {status}\r\n'.encode())
++    out.write(b'Content-type: application/json; charset=UTF-8\r\n')
++    out.write(b'Cache-Control: no-cache\r\n')
++    out.write(b'X-Content-Type-Options: nosniff\r\n')
++    if etag:
++        out.write(f'ETag: "{etag}"\r\n'.encode())
++    out.write(f'Content-Length: {len(body)}\r\n\r\n'.encode())
++    out.write(body)
++
++
++def send_not_modified(etag):
++    out = sys.stdout.buffer
++    out.write(b'Status: 304\r\n')
++    out.write(f'ETag: "{etag}"\r\n'.encode())
++    out.write(b'Cache-Control: no-cache\r\n\r\n')
++
++
++def fail(status, message):
++    send(status, {'ok': False, 'error': message})
++    sys.exit(0)
++
++
++def main():
++    if not amezo.API_ENABLED:
++        fail(404, 'API は無効です')
++    if os.environ.get('REQUEST_METHOD', 'GET') not in ('GET', 'HEAD'):
++        fail(405, '読み取り専用です')
++    params = urllib.parse.parse_qs(os.environ.get('QUERY_STRING', ''), keep_blank_values=True)
++
++    def one(key, default=None):
++        values = params.get(key)
++        return values[0] if values else default
++
++    if 'boards' in params:
++        boards = []
++        for b in amezo.boards_list():
++            files, _old = amezo.scan_threads(b['folder'], want_old=False)
++            boards.append({**b, 'threads': len(files)})
++        payload = {'ok': True, 'boards': boards}
++        etag = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32]
++        if os.environ.get('HTTP_IF_NONE_MATCH', '').strip('"') == etag:
++            send_not_modified(etag)
++            return
++        send(200, payload, etag)
++        return
++
++    board = one('board', '')
++    if not board or '/' in board or '..' in board or not amezo.is_board(board):
++        fail(400, '板名が不正です')
++
++    thread = one('thread')
++    if thread is None:
++        try:
++            limit = int(one('limit', '50'))
++        except ValueError:
++            fail(400, 'limit が不正です')
++        include_archived = one('archived', '0') in ('1', 'true')
++        threads = amezo.api_thread_list(board, limit, include_archived)
++        payload = {'ok': True, 'board': board, 'threads': threads}
++        etag = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32]
++        if os.environ.get('HTTP_IF_NONE_MATCH', '').strip('"') == etag:
++            send_not_modified(etag)
++            return
++        send(200, payload, etag)
++        return
++
++    try:
++        since = int(one('since', '0'))
++        if since < 0:
++            raise ValueError
++    except ValueError:
++        fail(400, 'since が不正です')
++    summary, posts = amezo.api_thread_posts(board, thread, since)
++    if summary is None:
++        fail(404, 'スレッドがありません')
++    if posts is None:
++        send(403, {'ok': False, 'error': '鍵つきスレッドの本文は API では出しません',
++                   'thread': summary})
++        return
++    payload = {'ok': True, 'thread': summary, 'posts': posts}
++    etag = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32]
++    if os.environ.get('HTTP_IF_NONE_MATCH', '').strip('"') == etag:
++        send_not_modified(etag)
++        return
++    send(200, payload, etag)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/config.sample.ini b/config.sample.ini
+index de8868c..7a56d45 100644
+--- a/config.sample.ini
++++ b/config.sample.ini
+@@ -39,3 +39,10 @@
+ ; 過去ログの圧縮 (archive.py): 退避された過去ログを、最後の書き込みからこの秒数 (0〜604800) 待ってから圧縮する。
+ ; 書き込みが続いているファイルを無駄に圧縮しないための工夫で、安全の保証は別の仕組みが担う。
+ ;ARCHIVE_QUIET_SECONDS = 600
++
++; 読み取り専用 JSON API (api.py)。false なら 404
++;API_ENABLED = true
++; 全体用 RSS (rss.xml / updates.xml) の生成。false なら作らない
++;RSS_ENABLED = true
++; 全体用 RSS を作り直す最短間隔 (秒、0〜86400)。投稿時に判定する
++;RSS_INTERVAL = 300
+diff --git a/setup_expose.py b/setup_expose.py
+index 6aee856..8727e35 100644
+--- a/setup_expose.py
++++ b/setup_expose.py
+@@ -62,10 +62,10 @@ def write_delpass(password):
+ 
+ # CGI として実行するスクリプト名 (拡張子なし)。None なら ./ 内の .cgi/.py を全て実行する
+ # (None だと /server.py のような URL でサーバー自身が再起動されるので注意)
+-ALLOWED_CGI = {"amezo", "dai", "admin", "jump"}
++ALLOWED_CGI = {"amezo", "dai", "admin", "jump", "api"}
+ 
+ # 板フォルダの外で配信を許可するパス
+-STATIC_ROOT_FILES = {"/", "/index.html", "/style.css", "/hide.js", "/ad.html"}
++STATIC_ROOT_FILES = {"/", "/index.html", "/style.css", "/hide.js", "/ad.html", "/rss.xml", "/updates.xml"}
+ 
+ # 板フォルダの中で配信を許可するファイル名
+ # (o数字.html は退避した過去ログ、kako.html はその一覧。x〜.html は含まない)
+@@ -121,7 +121,7 @@ def check_flock():
+ def setup_bbs_directories():
+     print("📂 BBS用のディレクトリとパーミッションを設定しています...")
+ 
+-    for cgi_script in ["amezo.py", "dai.py", "admin.py"]:
++    for cgi_script in ["amezo.py", "dai.py", "admin.py", "jump.py", "api.py"]:
+         if os.path.exists(cgi_script):
+             os.chmod(cgi_script, 0o755)
+             print(f"  - 実行権限付与: {cgi_script}")
+diff --git a/tests/api_test.py b/tests/api_test.py
+new file mode 100644
+index 0000000..b39480f
+--- /dev/null
++++ b/tests/api_test.py
+@@ -0,0 +1,159 @@
++# -*- coding: utf-8 -*-
++# 読み取り専用 API (api.py) と全体用 RSS (rss.xml / updates.xml) の結合テスト。
++# 一時フォルダにコピーしてサーバーを立て、投稿してから API と RSS を確認する。
++# 実行: python3 tests/api_test.py
++import json
++import os
++import re
++import shutil
++import socket
++import subprocess
++import sys
++import tempfile
++import time
++import urllib.error
++import urllib.parse
++import urllib.request
++import xml.etree.ElementTree as ET
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++ng = 0
++ok = 0
++
++
++def chk(name, cond, extra=''):
++    global ng, ok
++    if cond:
++        ok += 1
++        print(f'OK {name}')
++    else:
++        ng += 1
++        print(f'NG {name} {extra}')
++
++
++d = tempfile.mkdtemp(prefix='amezo_api_')
++shutil.copytree(ROOT, d, dirs_exist_ok=True,
++                ignore=shutil.ignore_patterns('.git', '__pycache__', 'tests', '*.patch', 'sapo-script.zip'))
++with open(os.path.join(d, 'config.ini'), 'w', encoding='utf-8') as f:
++    f.write('POST_INTERVAL = 0\nGLOBAL_WINDOW = 0\nRSS_INTERVAL = 0\n')
++for b in ('main', 'zatsu', 'test'):
++    os.makedirs(os.path.join(d, b), exist_ok=True)
++
++with socket.socket() as s:
++    s.bind(('127.0.0.1', 0))
++    port = s.getsockname()[1]
++BASE = f'http://127.0.0.1:{port}'
++srv = subprocess.Popen([sys.executable, 'setup_expose.py', '--no-tunnel', '--port', str(port)],
++                       cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++
++
++def req(path, data=None, headers=None):
++    rq = urllib.request.Request(BASE + path, data=data, headers=headers or {})
++    try:
++        with urllib.request.urlopen(rq, timeout=15) as resp:
++            return resp.status, dict(resp.headers), resp.read()
++    except urllib.error.HTTPError as e:
++        return e.code, dict(e.headers), e.read()
++
++
++def post(fields):
++    return req('/amezo.cgi', data=urllib.parse.urlencode(fields).encode())
++
++
++try:
++    for _ in range(60):
++        try:
++            if req('/style.css')[0] == 200:
++                break
++        except Exception:
++            pass
++        time.sleep(0.5)
++    else:
++        print('NG サーバーが起動しない')
++        sys.exit(1)
++
++    st, hd, body = post({'folder': 'main', 'name': '名無し#tripPW', 'subj': 'APIテスト<題名>',
++                         'comm': '本文1 https://example.com/'})
++    chk('投稿できる', st == 200, f'st={st}')
++    files = [f for f in os.listdir(os.path.join(d, 'main')) if re.fullmatch(r'\d+\.html', f)]
++    chk('スレッドファイルができる', len(files) == 1, str(files))
++    res = files[0][:-5]
++    st, hd, body = post({'folder': 'main', 'res': res, 'name': '返信者', 'comm': '本文2'})
++    chk('返信できる', st == 200, f'st={st}')
++
++    # ---- API: boards / 一覧 / スレッド / since ----
++    st, hd, body = req('/api.cgi?boards')
++    data = json.loads(body)
++    chk('api boards', st == 200 and data['ok'] and
++        [b['folder'] for b in data['boards']] == ['main', 'zatsu', 'test'], body[:200])
++    chk('api boards スレッド数', data['boards'][0]['threads'] == 1)
++
++    st, hd, body = req('/api.cgi?board=main')
++    data = json.loads(body)
++    t = data['threads'][0]
++    chk('api 一覧', st == 200 and t['thread'] == res and t['title'] == 'APIテスト<題名>'
++        and t['count'] == 2 and t['last_num'] == 2 and t['locked'] is False, body[:300])
++    etag = hd.get('ETag', '').strip('"')
++    st2, hd2, body2 = req('/api.cgi?board=main', headers={'If-None-Match': f'"{etag}"'})
++    chk('api ETag 304', bool(etag) and st2 == 304, f'st={st2}')
++
++    st, hd, body = req(f'/api.cgi?board=main&thread={res}')
++    data = json.loads(body)
++    posts = data['posts']
++    chk('api スレッド全レス', st == 200 and [p['num'] for p in posts] == [1, 2], body[:300])
++    chk('api トリップ分離', posts[0]['name'] == '名無し' and bool(posts[0]['trip']))
++    chk('api 本文テキスト', posts[1]['body_text'] == '本文2')
++    chk('api 中継リンク保持', 'jump.cgi?' in posts[0]['body_html'])
++
++    st, hd, body = req(f'/api.cgi?board=main&thread={res}&since=1')
++    data = json.loads(body)
++    chk('api since 差分', [p['num'] for p in data['posts']] == [2])
++
++    st, hd, body = req('/api.cgi?board=main&thread=999999999999')
++    chk('api 無いスレッド 404', st == 404 and json.loads(body)['ok'] is False)
++    st, hd, body = req('/api.cgi?board=../etc')
++    chk('api 不正な板 400', st == 400)
++    st, hd, body = req('/api.cgi?board=main', data=b'x=1')
++    chk('api POST 405', st == 405, f'st={st}')
++
++    # ---- 鍵つき: 本文は出さない ----
++    r = subprocess.run([sys.executable, '-c',
++                        f"import amezo; print(amezo.thread_set_lock('main', '{res}', True))"],
++                       cwd=d, capture_output=True, text=True)
++    chk('鍵をかけられる', r.stdout.strip() == 'True', r.stderr[:200])
++    st, hd, body = req(f'/api.cgi?board=main&thread={res}')
++    data = json.loads(body)
++    chk('api 鍵つき 403・本文なし', st == 403 and data['ok'] is False
++        and data['thread']['locked'] is True and 'posts' not in data, body[:300])
++    st, hd, body = req('/api.cgi?board=main')
++    t = json.loads(body)['threads'][0]
++    chk('api 鍵つき一覧は題名とレス数だけ', t['locked'] is True and t['count'] == 2)
++
++    # ---- RSS 2本 ----
++    st, hd, body = req('/rss.xml')
++    root = ET.fromstring(body)
++    items = root.findall('./channel/item')
++    chk('rss.xml 配信と項目', st == 200 and len(items) == 1
++        and items[0].findtext('title') == 'APIテスト<題名>'
++        and items[0].findtext('category') == '広場', body[:300])
++    st, hd, body = req('/updates.xml')
++    root = ET.fromstring(body)
++    items = root.findall('./channel/item')
++    chk('updates.xml 【N番】付き', st == 200 and len(items) == 1
++        and items[0].findtext('title') == '【2番】APIテスト<題名>', body[:300])
++    chk('rss 題名エスケープ', b'API' in body and '<題名>'.encode() not in body)
++
++    # ---- 出してはいけないもの ----
++    for path in ('/jump_secret.txt', '/main/keys.txt', '/config.ini', '/api.py/../config.ini'):
++        st, hd, body = req(path)
++        chk(f'配信しない {path}', st in (400, 404), f'st={st}')
++finally:
++    srv.terminate()
++    try:
++        srv.wait(timeout=5)
++    except Exception:
++        srv.kill()
++    shutil.rmtree(d, ignore_errors=True)
++
++print(f'== OK {ok} / NG {ng}')
++sys.exit(1 if ng else 0)
+diff --git a/tests/unit_test.py b/tests/unit_test.py
+index 17ba2dd..264571f 100644
+--- a/tests/unit_test.py
++++ b/tests/unit_test.py
+@@ -175,5 +175,27 @@ k1 = amezo.load_secret('new_secret.txt')
+ chk('鍵: 無ければ作る (32バイト)', len(k1) if k1 else 0, 32)
+ chk('鍵: 作った鍵を読み直せる', amezo.load_secret('new_secret.txt'), k1)
+ 
++
++# ---- API / RSS: レス行の解析 ----
++_line1 = ('<html><head><title>題名 </title></head><body><dl><dt>1'
++          '<font size=+2 color=red><b>題名 </b></font>投稿者：'
++          '<font color=forestgreen><b>名無し◆AbCdEfGhIj </b></font>'
++          '<font size=-1 class="meta" data-id="XYZ12345" data-trip="AbCdEfGhIj">'
++          '　投稿日：2026年12月20日(日)21時54分12秒 ID:XYZ12345</font>'
++          '<br><dd>本文&amp;テスト<br>2行目 </dl>\n')
++_p = amezo.parse_res_line(_line1)
++chk('api: レス番号', _p['num'], 1)
++chk('api: 名前からトリップを分ける', (_p['name'], _p['trip']), ('名無し', 'AbCdEfGhIj'))
++chk('api: ID', _p['id'], 'XYZ12345')
++chk('api: 日時 ISO', _p['date_iso'], '2026-12-20T21:54:12+09:00')
++chk('api: 本文テキスト', _p['body_text'], '本文&テスト\n2行目')
++chk('api: 形の違う行は None', amezo.parse_res_line('<form action="x">'), None)
++chk('api: XML エスケープ', amezo._xml_escape('<a>&"\''), '&lt;a&gt;&amp;&quot;&apos;')
++chk('api: スレッド番号から作成日時', amezo._res_created_dt('261220215412').isoformat(),
++    '2026-12-20T21:54:12+09:00')
++v, e = loadcfg('API_ENABLED = false\nRSS_INTERVAL = 300\n')
++chk('config: API/RSS 項目', v, {'API_ENABLED': False, 'RSS_INTERVAL': 300})
++
++
+ print(f'== OK {ok} / NG {ng}')
+ sys.exit(1 if ng else 0)
