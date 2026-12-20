@@ -12,6 +12,8 @@ import os
 import re
 import time
 import fcntl
+import hashlib
+import hmac
 import html
 import urllib.parse
 from datetime import datetime
@@ -35,6 +37,8 @@ td.body { max-width: 32em; word-break: break-all; }
 form.inline { display: inline; }
 .msg { padding: 6px 10px; border: 1px solid #c33; margin: 8px 0; }
 .msg.ok { border-color: #393; }
+.keybox { border: 2px solid #c60; padding: 10px 14px; margin: 10px 0; background: #fff8e8; }
+.keybox code { font-size: 1.3em; letter-spacing: 0.05em; user-select: all; }
 button { padding: 4px 12px; }
 </style>"""
 
@@ -106,7 +110,7 @@ def login_page(message=''):
 
 def fail_store(update):
     """admin_fail.mem を排他ロックして update(fails, now) を実行し、書き戻す。
-    fails: {ip: (失敗回数, 最終失敗時刻)}。ファイルを開けなければ None (呼び出し側は拒否する)"""
+    fails: {接続元の鍵つきハッシュ: (失敗回数, 最終失敗時刻)}。ファイルを開けなければ None (呼び出し側は拒否する)"""
     try:
         fd = os.open(FAIL_FILE, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
@@ -129,8 +133,10 @@ def fail_store(update):
 
 def authenticate(pw):
     ip = amezo.client_ip() or 'unknown'
+    # IP は保存せず、鍵つきハッシュで数える (IPv6 は上位64bitでまとめる)
+    who = hmac.new(amezo.id_key(), ('adm:' + amezo.ip_unit(ip)).encode(), hashlib.sha256).hexdigest()[:24]
 
-    blocked = fail_store(lambda fails, now: fails.get(ip, (0, 0))[0] >= MAX_FAILS)
+    blocked = fail_store(lambda fails, now: fails.get(who, (0, 0))[0] >= MAX_FAILS)
     if blocked is None:
         page('管理画面', msg_html('状態ファイル (admin_fail.mem) を開けないため、受け付けられません。', ok=False))
     if blocked:
@@ -144,9 +150,9 @@ def authenticate(pw):
 
     def record(fails, now):
         if ok:
-            fails.pop(ip, None)
+            fails.pop(who, None)
         else:
-            fails[ip] = (fails.get(ip, (0, 0))[0] + 1, now)
+            fails[who] = (fails.get(who, (0, 0))[0] + 1, now)
 
     fail_store(record)
     return ok
@@ -269,13 +275,15 @@ def show_threads(pw, folder, message='', ok=True):
     for mt, res, path in active[:LIST_LIMIT]:
         title, count = thread_summary(path)
         rows += (f'<tr><td>{E(title) or "(題名なし)"}</td><td>{count}</td><td>{fmt_time(mt)}</td><td>'
+                 + ('🔒' if amezo.thread_is_locked(folder, res) else '') + '</td><td>'
                  + btn(pw, 'レスを見る', act='replies', folder=folder, res=res) + ' '
+                 + btn(pw, '鍵の管理', act='keys', folder=folder, res=res) + ' '
                  + btn(pw, '非表示', confirm='このスレッドを非表示にします。よろしいですか?',
                        act='hide', folder=folder, res=res)
                  + '</td></tr>')
     body = msg_html(message, ok) + nav(pw)
     if rows:
-        body += '<table><tr><th>題名</th><th>レス数</th><th>更新</th><th></th></tr>' + rows + '</table>'
+        body += '<table><tr><th>題名</th><th>レス数</th><th>更新</th><th>鍵</th><th></th></tr>' + rows + '</table>'
         if len(active) > LIST_LIMIT:
             body += f'<p>新しい順に {LIST_LIMIT} 件だけ表示しています (全 {len(active)} 件)。</p>'
     else:
@@ -320,7 +328,70 @@ def show_replies(pw, folder, res, message='', ok=True):
     page(f'{title or "(題名なし)"} ({folder}/{res})', body)
 
 
+def show_keys(pw, folder, res, message='', ok=True, issued=None):
+    """鍵の管理: 鍵のかけ外し、キーの発行・失効。発行したキーは、この画面に1度だけ出す"""
+    path = f'./{folder}/{res}.html'
+    if not os.path.exists(path):
+        fatal(pw, 'スレッドがありません。')
+    title, _count = thread_summary(path)
+    locked = amezo.thread_is_locked(folder, res)
+
+    body = msg_html(message, ok) + nav(pw, folder)
+    if issued is not None:
+        body += ('<div class="keybox"><b>キーを発行しました。この画面を閉じると、二度と表示されません。</b>'
+                 '<br>いまのうちに控えて、書き込んでよい人に渡してください。<br><br>'
+                 f'<code>{E(issued)}</code></div>')
+    body += ('<p>状態: <b>' + ('🔒 鍵つき (認証キーがないと書き込めません)' if locked
+                               else '鍵なし (誰でも書き込めます)') + '</b></p><p>')
+    if locked:
+        body += (btn(pw, '鍵を外す', confirm='このスレッドの鍵を外して、誰でも書き込めるようにします。よろしいですか?',
+                     act='unlock', folder=folder, res=res) + ' '
+                 + btn(pw, '書き込みフォームを作り直す', act='lock', folder=folder, res=res))
+    else:
+        body += btn(pw, '鍵をかける', confirm='このスレッドに鍵をかけます。キーを持たない人は書き込めなくなります。よろしいですか?',
+                    act='lock', folder=folder, res=res)
+    body += '</p><p>※ 鍵つきでも、読むのは誰でもできます。</p>'
+
+    rows = ''
+    for r in amezo.keys_load(folder):
+        if r['scope'] != '*' and r['scope'] != res:
+            continue        # このスレッドで使えるキーだけ
+        active = r['status'] == 'active'
+        rows += (f'<tr><td>{E(r["id"])}</td><td>{E(r["label"])}</td><td>'
+                 + ('この板の鍵つきスレッドどれでも' if r['scope'] == '*' else 'このスレッドだけ')
+                 + f'</td><td>{fmt_time(r["created"])}</td><td>' + ('有効' if active else '失効') + '</td><td>'
+                 + (btn(pw, '失効', confirm=('このキーは、この板の鍵つきスレッド全部で使えなくなります。よろしいですか?'
+                                             if r['scope'] == '*' else 'このキーを失効します。よろしいですか?'),
+                        act='revoke', id=r['id'], folder=folder, res=res) if active else '')
+                 + '</td></tr>')
+    body += '<h3>キー</h3>'
+    if rows:
+        body += ('<table><tr><th>ID</th><th>ラベル</th><th>範囲</th><th>発行日時</th><th>状態</th><th></th></tr>'
+                 + rows + '</table>')
+    else:
+        body += '<p>このスレッドで使えるキーはまだありません。</p>'
+    body += ('<h3>キーを発行する</h3>'
+             f'<form method="post" action="admin.cgi">{hidden(pw, act="issue", folder=folder, res=res)}'
+             'ラベル (誰に渡すか。40文字まで) <input type="text" name="label" size="24"><br>'
+             '範囲 <label><input type="radio" name="scope" value="thread" checked> このスレッドだけ</label> '
+             '<label><input type="radio" name="scope" value="board"> この板の鍵つきスレッドどれでも</label><br>'
+             '<button type="submit">発行</button></form>'
+             '<p>鍵をかける前にキーを発行しても、あとから発行してもかまいません。'
+             'キーは発行したときに1度だけ表示されます (サーバーにはハッシュしか残りません)。</p>')
+    page(f'鍵の管理: {title or "(題名なし)"} ({folder}/{res})', body)
+
+
 # ---- 操作 ------------------------------------------------------------------
+
+def do_set_lock(folder, res, on):
+    if not os.path.exists(f'./{folder}/{res}.html'):
+        return False, 'スレッドがありません。'
+    if not amezo.thread_set_lock(folder, res, on):
+        return False, '鍵の印のファイルを更新できませんでした。'
+    if on:
+        return True, f'スレッド {res} に鍵をかけました。'
+    return True, f'スレッド {res} の鍵を外しました。'
+
 
 def do_delete(folder, res, nums):
     path = f'./{folder}/{res}.html'
@@ -445,6 +516,27 @@ def main():
 
     if act == 'replies':
         show_replies(pw, folder, res)
+    elif act == 'keys':
+        show_keys(pw, folder, res)
+    elif act in ('lock', 'unlock'):
+        ok, message = do_set_lock(folder, res, act == 'lock')
+        if ok:
+            message += regen(folder)
+        show_keys(pw, folder, res, message, ok)
+    elif act == 'issue':
+        scope = '*' if get('scope') == 'board' else res
+        result = amezo.key_issue(folder, get('label'), scope)
+        if not result or not result[1]:
+            show_keys(pw, folder, res, 'キーを保存できませんでした。', False)
+        _key_id, issued = result
+        show_keys(pw, folder, res, regen(folder), True, issued)
+    elif act == 'revoke':
+        key_id = get('id')
+        ok = bool(re.fullmatch(r'[A-Z2-7]{4}', key_id)) and bool(amezo.key_revoke(folder, key_id))
+        message = f'キー {key_id} を失効しました。' if ok else 'キーを失効できませんでした。'
+        if ok:
+            message += regen(folder)
+        show_keys(pw, folder, res, message, ok)
     elif act == 'delete':
         nums = [int(x) for x in params.get('del', []) if re.fullmatch(r'[0-9]{1,6}', x)]
         ok, message = do_delete(folder, res, nums)

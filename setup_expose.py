@@ -6,11 +6,19 @@
 #   - /amezo.cgi と /amezo.py はどちらも amezo.py を実行する
 #     (フォームの action="../amezo.cgi" のまま動く。古い Perl 版 .cgi は実行されない)
 #   - 静的ファイルは「許可リスト方式」で配信する。許可するのは次のものだけ:
-#       /  /index.html  /style.css  /hide.js
+#       /  /index.html  /style.css  /hide.js  /ad.html
 #       blist.txt に載っている板フォルダの index.html / index2.html / 数字.html
 #     delpass.txt, global.mem, ng.txt, x〜.html (非表示スレッド), ソースなどは 404 になる
+#   - 許可リスト判定の前に、不正な形のパス ('//' '%' '\' NUL '..' '.' の区間、'/' で始まらない形) は 400 で止める
+#     (PHP 版 router.php と同じ。判定はデコードする前の生のパスで行う)
+#   - 圧縮済みの過去ログ (o数字.html.gz) は、o数字.html の URL のまま配信する (中身は router.php の serve_archived と同じ)
 
+import argparse
+import fcntl
+import gzip
+import hashlib
 import os
+import secrets
 import shutil
 import time
 import subprocess
@@ -18,7 +26,9 @@ import threading
 import sys
 import re
 import socket
+import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8000
@@ -26,12 +36,35 @@ PORT = 8000
 # POST ボディの上限 (amezo.py 側の上限は 7500 バイト)
 MAX_POST_BYTES = 64 * 1024
 
+# --make-hash の形式 (amezo.py の make_hash と同じ: pbkdf2_sha256$回数$salt$hash)
+HASH_ITERATIONS = 100000
+
+
+def make_hash(password, iterations=HASH_ITERATIONS):
+    """amezo.py の make_hash() と同じ形式。amezo.py を import せずに作れる"""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return f"pbkdf2_sha256${iterations}${salt.hex()}${dk.hex()}"
+
+
+def write_delpass(password):
+    if not password:
+        print("❌ 合言葉が空です。")
+        return False
+    fd = os.open("delpass.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)          # 既存ファイルがある場合も 0600 にそろえる
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(make_hash(password) + "\n")
+    print("✅ delpass.txt を作りました。管理画面は /admin.cgi です。")
+    return True
+
+
 # CGI として実行するスクリプト名 (拡張子なし)。None なら ./ 内の .cgi/.py を全て実行する
 # (None だと /server.py のような URL でサーバー自身が再起動されるので注意)
-ALLOWED_CGI = {"amezo", "dai", "admin"}
+ALLOWED_CGI = {"amezo", "dai", "admin", "jump"}
 
 # 板フォルダの外で配信を許可するパス
-STATIC_ROOT_FILES = {"/", "/index.html", "/style.css", "/hide.js"}
+STATIC_ROOT_FILES = {"/", "/index.html", "/style.css", "/hide.js", "/ad.html"}
 
 # 板フォルダの中で配信を許可するファイル名
 # (o数字.html は退避した過去ログ、kako.html はその一覧。x〜.html は含まない)
@@ -52,6 +85,35 @@ def load_boards():
     except OSError:
         pass
     return boards
+
+
+def check_flock():
+    """このディレクトリで flock が効くか確かめる (Google Drive のマウント上では効かないことがある。PHP 版と同じ方式)"""
+    path = os.path.join(os.getcwd(), ".flock_test")
+    fd1 = fd2 = None
+    try:
+        fd1 = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd2 = os.open(path, os.O_RDWR)
+        fcntl.flock(fd1, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            effective = False
+        except OSError:
+            effective = True
+    except OSError as e:
+        print(f"  ⚠️ ロックの確認ができませんでした: {e}")
+        return
+    finally:
+        for fd in (fd1, fd2):
+            if fd is not None:
+                os.close(fd)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if not effective:
+        print("  ⚠️ このディレクトリでは flock が効いていません (Google Drive 上など)。")
+        print("     同時に投稿されるとファイルが壊れるおそれがあります。/content などのローカルディスクに置いてください。")
 
 
 # 1. BBSの初期ディレクトリ・パーミッション設定
@@ -77,7 +139,10 @@ def setup_bbs_directories():
 
     if not os.path.exists("delpass.txt"):
         print("  ℹ️ delpass.txt がありません。削除機能を使うなら次で作成してください:")
-        print("     !python3 amezo.py --make-hash 合言葉 > delpass.txt")
+        print("     !python3 setup_expose.py --make-hash 合言葉")
+        print("     (または: !python3 amezo.py --make-hash 合言葉 > delpass.txt)")
+
+    check_flock()
 
     # blist.txt に定義されている板用フォルダを作成
     boards = sorted(load_boards()) if os.path.exists("blist.txt") else DEFAULT_BOARDS
@@ -111,17 +176,119 @@ def cleanup_old_processes(port=PORT):
     time.sleep(2)
 
 
+# ---- パスの形の検査 (PHP 版 router.php と同じ) --------------------------------
+# REQUEST のパス ('?' より前) を、デコードする前の生のまま使う。
+# '//' '%' '\' NUL '..' '.' の区間、'/' で始まらない形 (http://… の絶対形式) は 400 で止める。
+_DOT_SEGMENT_RE = re.compile(r'(?:^|/)\.(?:/|$)')
+
+
+def is_malformed_path(raw_path):
+    if raw_path == "" or not raw_path.startswith("/"):
+        return True
+    if "//" in raw_path or "%" in raw_path or "\\" in raw_path or "\x00" in raw_path or ".." in raw_path:
+        return True
+    return bool(_DOT_SEGMENT_RE.search(raw_path))
+
+
+def accepts_gzip(header):
+    """Accept-Encoding が gzip を受け付けるか (gzip;q=0 は受け付けない。router.php の accepts_gzip と同じ)"""
+    for tok in (header or "").split(","):
+        parts = [p.strip() for p in tok.split(";")]
+        if parts[0].lower() not in ("gzip", "x-gzip"):
+            continue
+        q = 1.0
+        for p in parts[1:]:
+            m = re.fullmatch(r'q=([0-9.]+)', p, re.IGNORECASE)
+            if m:
+                q = float(m.group(1))
+        return q > 0
+    return False
+
+
 # 2. PythonによるCGI対応Webサーバー
 class MyCGIHandler(SimpleHTTPRequestHandler):
+    verbose = False                   # --verbose のとき True (要求行も出す)
+
+    # ---- 生のパスの取り出しと、不正な形の拒否 ----
+    def raw_path(self):
+        """要求行からそのまま取り出したパス ('?' より前、デコードしない)。
+        http.server は self.path の '//' を正規化してしまうことがあるので、要求行を正とする"""
+        try:
+            parts = self.raw_requestline.decode("iso-8859-1").split()
+            target = parts[1] if len(parts) >= 2 else self.path
+        except Exception:
+            target = self.path
+        return target.split("?", 1)[0]
+
+    def reject_if_malformed(self):
+        """不正な形のパスなら 400 を返して True (処理を止める)"""
+        if self.verbose:
+            print(f"  {self.command} {self.path}")
+        if is_malformed_path(self.raw_path()):
+            self.send_error(400, "Bad Request")
+            return True
+        return False
+
+    # ---- 圧縮済みの過去ログ (o数字.html.gz) の配信 ----
+    def archived_gz_path(self):
+        """この要求が /板/o数字.html で、配信すべき .gz があればそのパス。無ければ None。
+        平文があって更新日時が違うときは gz が古いので None (平文を従来どおり配信する)"""
+        m = re.fullmatch(r'/([^/]+)/(o\d+\.html)', self.raw_path())
+        if not m or m.group(1) not in load_boards():
+            return None
+        plain = os.path.join(m.group(1), m.group(2))
+        gz = plain + ".gz"
+        if not os.path.isfile(gz):
+            return None
+        if os.path.isfile(plain) and int(os.path.getmtime(plain)) != int(os.path.getmtime(gz)):
+            return None
+        return gz
+
+    def serve_archived(self, gz, head_only=False):
+        """o数字.html.gz を、o数字.html の URL のまま返す (router.php の serve_archived と同じ)。
+        gzip を受け付ける相手には圧縮のまま、受け付けない相手には展開して返す (zlib 相当の gzip は常に使えるので 406 は無い)"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=UTF-8")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "public, max-age=3600")
+        if accepts_gzip(self.headers.get("Accept-Encoding", "")):
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(os.path.getsize(gz)))
+            self.end_headers()
+            if not head_only:
+                with open(gz, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, 64 * 1024)
+        else:
+            self.end_headers()
+            if not head_only:
+                with gzip.open(gz, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, 64 * 1024)
 
     # ---- ルーティング ----
     def do_GET(self):
-        if self.is_cgi_request():
+        if self.reject_if_malformed():
+            return
+        gz = self.archived_gz_path()
+        if gz is not None:
+            self.serve_archived(gz)
+        elif self.is_cgi_request():
             self.run_custom_python_cgi()
         else:
             super().do_GET()          # 静的ファイル (send_head で許可リスト判定)
 
+    def do_HEAD(self):
+        if self.reject_if_malformed():
+            return
+        gz = self.archived_gz_path()
+        if gz is not None:
+            self.serve_archived(gz, head_only=True)
+        else:
+            super().do_HEAD()         # send_head で許可リスト判定 (従来どおり)
+
     def do_POST(self):
+        if self.reject_if_malformed():
+            return
         if self.is_cgi_request():
             self.run_custom_python_cgi()
         else:
@@ -305,6 +472,36 @@ def wait_for_server(port=PORT, timeout=10):
     return False
 
 
+def http_status(port, path):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except OSError:
+        return 0
+
+
+def self_check(port):
+    """起動直後の確認: 板一覧や中継は出る / 鍵やパスワードやソースは配られない (PHP 版と同じ。失敗しても起動は続ける)"""
+    print("🔎 起動チェック:")
+    good = True
+    for path, want in [("/dai.cgi", 200), ("/jump.cgi", 200), ("/style.css", 200), ("/hide.js", 200),
+                       ("//amezo.py", 400), ("/setup_expose.py", 404),
+                       ("/trip_secret.txt", 404), ("/id_secret.txt", 404), ("/delpass.txt", 404),
+                       ("/cap.txt", 404), ("/blist.txt", 404), ("/config.ini", 404),
+                       ("/key_secret.txt", 404), ("/jump_secret.txt", 404), ("/ng.txt", 404),
+                       ("/archive.py", 404), ("//archive.py", 400)]:
+        got = http_status(port, path)
+        mark = "✅" if got == want else "❌"
+        if got != want:
+            good = False
+        print(f"  {mark} {path} -> {got}" + ("" if got == want else f" (期待: {want})"))
+    if not good:
+        print("  ⚠️ 期待と違う結果があります。公開する前に setup_expose.py の配信判定を確認してください。")
+    return good
+
+
 # 3. トンネルによる外部公開
 def start_tunnel(port=PORT):
     print("☁️ Cloudflare Tunnel をセットアップしています...")
@@ -351,7 +548,14 @@ def start_tunnel(port=PORT):
     return tunnel_process
 
 
-if __name__ == "__main__":
+def main():
+    ap = argparse.ArgumentParser(description="あめぞう風掲示板 Python 版の起動スクリプト")
+    ap.add_argument("--make-hash", metavar="PASSWORD", help="管理用パスワードを delpass.txt に作って終了する (amezo.make_hash と同じ形式、0600)")
+    ap.add_argument("--no-tunnel", action="store_true", help="トンネルを張らず、ローカルだけで起動する")
+    ap.add_argument("--port", type=int, default=PORT, help=f"ポート (既定: {PORT})")
+    ap.add_argument("--verbose", action="store_true", help="要求行も全部出す")
+    args = ap.parse_args()
+
     # __file__ が無い環境 (Jupyter/Colab) では os.getcwd() を使う
     try:
         BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -360,27 +564,45 @@ if __name__ == "__main__":
 
     os.chdir(BASE_DIR)
 
-    cleanup_old_processes()
+    if args.make_hash is not None:
+        return 0 if write_delpass(args.make_hash) else 1
+
+    MyCGIHandler.verbose = args.verbose
+
+    cleanup_old_processes(port=args.port)
     setup_bbs_directories()
 
-    server = run_cgi_server(port=PORT)
+    server = run_cgi_server(port=args.port)
 
-    if wait_for_server(port=PORT):
-        tunnel_proc = start_tunnel(port=PORT)
-
-        try:
-            print("\n⏳ サーバー稼働中... 停止するには Ctrl+C を押してください。")
-            while True:
-                if tunnel_proc.poll() is not None:
-                    print("⚠️ トンネルプロセスが終了しました。")
-                    break
-                time.sleep(5)
-        except KeyboardInterrupt:
-            print("\n🛑 終了シグナルを検知しました。プロセスを停止します...")
-        finally:
-            tunnel_proc.terminate()
-            server.shutdown()
-            print("✅ プロセスを安全に停止しました。")
-    else:
+    if not wait_for_server(port=args.port):
         print("❌ Webサーバーが起動しませんでした。")
         server.shutdown()
+        return 1
+
+    self_check(args.port)
+
+    tunnel_proc = None
+    if args.no_tunnel:
+        print(f"\n🏠 ローカルで起動しました: http://127.0.0.1:{args.port}/\n")
+    else:
+        tunnel_proc = start_tunnel(port=args.port)
+
+    try:
+        print("\n⏳ サーバー稼働中... 停止するには Ctrl+C を押してください。")
+        while True:
+            if tunnel_proc is not None and tunnel_proc.poll() is not None:
+                print("⚠️ トンネルプロセスが終了しました。")
+                break
+            time.sleep(5)
+    except KeyboardInterrupt:
+        print("\n🛑 終了シグナルを検知しました。プロセスを停止します...")
+    finally:
+        if tunnel_proc is not None:
+            tunnel_proc.terminate()
+        server.shutdown()
+        print("✅ プロセスを安全に停止しました。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

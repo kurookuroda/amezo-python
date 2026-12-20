@@ -2,3 +2,12 @@ trip_secret.txt
 trip_secret.txt.tmp*
 id_secret.txt
 id_secret.txt.tmp*
+key_secret.txt
+jump_secret.txt
+global.mem
+admin_fail.mem
+config.ini
+keys.txt
+*.lock
+*.tmp*
+__pycache__/

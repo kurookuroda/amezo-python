@@ -14,6 +14,8 @@ import html
 import hashlib
 import base64
 import socket
+import ipaddress
+import gzip as gzip_module
 from datetime import datetime, timedelta, timezone
 
 # スクリプトのあるディレクトリに固定
@@ -43,7 +45,10 @@ URLBASE = 'http://ame.x0.com/'
 ADMIN = 'サポート'
 
 POST_INTERVAL = 5
+GLOBAL_WINDOW = 180        # 同じ IP の新規スレッド作成の間隔 (秒)。0 なら実質無制限 (config.ini で変更可)
 MAX_THREADS = 200          # この数を超えた古いスレッドは o数字.html に退避 (0 なら退避しない)
+JUMP_ENABLED = True        # 投稿の URL を、署名つきの中継ページ (jump.cgi) 経由のリンクにする
+ARCHIVE_QUIET_SECONDS = 600  # 過去ログの圧縮 (archive.py): 最後の書き込みからこの秒数は触らない
 KAKO_FILE = 'kako.html'    # 退避したスレッド(過去ログ)の一覧ページ
 KAKO_LIST = 'kako.txt'     # 退避したスレッドの題名の一覧。1行: o数字.html<>題名 (古い順に追記)
 KAKO_SEP = '<>'            # 題名は < と > をエスケープ済みなので、<> は題名に現れない
@@ -87,6 +92,165 @@ TRIP_PASS_MAX = 100        # パスワードの最大文字数 (超えた分は�
 TRIP_MARK = '◆'            # トリップの印 (名前に直接書かれたら ◇ に置き換える)
 CAP_MARK = '★'             # キャップの印 (名前に直接書かれたら ☆ に置き換える)
 CAP_FILE = 'cap.txt'       # 1行: 表示名,パスワードのハッシュ (amezo.py --make-hash で作る)
+
+# ---- 認証キー (鍵つきスレッド) -------------------------------------------------
+KEY_SECRET_FILE = 'key_secret.txt'   # キーのハッシュ用の秘密鍵 (トリップ/ID とは別)
+KEY_CTX = 'key:'           # 公開後に変えない
+KEYS_FILE = 'keys.txt'     # 板ごと: <板>/keys.txt
+KEY_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+
+# ---- 中継ページ (jump.py): 投稿の URL への署名つきリンク -------------------------
+JUMP_SECRET_FILE = 'jump_secret.txt' # 署名用の秘密鍵 (他の鍵とは別)。失うと、投稿済みの中継リンクが全部使えなくなる
+JUMP_CTX = 'jump:'         # 公開後に変えない
+JUMP_SIG_LEN = 22          # 署名の長さ (base64url で22文字 = 132bit)
+URL_MAX_LEN = 2000
+
+# ---- 設定ファイル (config.ini) -------------------------------------------------
+# config.ini は実行されない形式。キー・型・範囲・文字種を検査して、外れた値は無視する (理由は標準エラーに出る)。
+# 値の中の ${…} や定数名は展開しない (そのままの文字列として検査する)。
+# 古い config.php のような「読み込むと実行される設定」は無い (あれば警告だけ出す)。
+
+def config_schema():
+    """名前 => (型, 既定値, 最小, 最大)。最小・最大は、int なら値、text なら文字数、ips なら個数"""
+    return {
+        'AMEZO': ('text', '＠あめぞう', 0, 40),
+        'URLBASE': ('url', 'http://ame.x0.com/', 0, 200),
+        'ADMIN': ('text', 'サポート', 1, 20),
+        'POST_INTERVAL': ('int', 5, 0, 3600),
+        'GLOBAL_WINDOW': ('int', 180, 0, 86400),
+        'MAX_THREADS': ('int', 200, 0, 100000),
+        'PAGE_CACHE': ('int', 10, 0, 3600),
+        'MAX_POST_BYTES': ('int', 7500, 1000, 1000000),
+        'SUBJ_MAX': ('int', 45, 1, 500),
+        'NAME_MAX': ('int', 25, 1, 200),
+        'MAIL_MAX': ('int', 50, 1, 500),
+        'COMM_MAX': ('int', 400, 1, 10000),
+        'COMM_LINES_MAX': ('int', 20, 1, 1000),
+        'HASH_ITERATIONS': ('int', 100000, 1000, 5000000),
+        'TRUSTED_PROXIES': ('ips', ['127.0.0.1', '::1'], 0, 16),
+        'JUMP_ENABLED': ('bool', True, 0, 1),
+        'ARCHIVE_QUIET_SECONDS': ('int', 600, 0, 604800),
+    }
+
+
+def config_check(type_, v, min_, max_):
+    """1つの値を検査する。通れば (True, 型を直した値)、外れれば (False, 理由)"""
+    if type_ == 'int':
+        if not isinstance(v, str) or not re.fullmatch(r'-?\d{1,12}', v.strip()):
+            return False, '整数ではありません'
+        n = int(v.strip())
+        return (True, n) if min_ <= n <= max_ else (False, f'{min_}〜{max_} の範囲外です')
+    if type_ == 'bool':
+        l = v.strip().lower() if isinstance(v, str) else ''
+        if l in ('1', 'true', 'yes', 'on'):
+            return True, True
+        if l in ('0', 'false', 'no', 'off'):
+            return True, False
+        return False, 'true / false ではありません'
+    if type_ == 'text':   # 画面にそのまま出す文字列。HTML や展開に使われうる文字は入れさせない
+        if not isinstance(v, str):
+            return False, '文字列ではありません'
+        if re.search(r'[\x00-\x1f\x7f<>"\'&$\\]', v):
+            return False, '使えない文字 (制御文字 < > " \' & $ \\) を含みます'
+        return (True, v) if min_ <= len(v) <= max_ else (False, f'{min_}〜{max_} 文字ではありません')
+    if type_ == 'url':
+        if not isinstance(v, str) or len(v.encode('utf-8')) > max_ or \
+                (v != '' and not re.fullmatch(r'https?://[A-Za-z0-9][A-Za-z0-9.\-:/_]*', v)):
+            return False, 'http:// か https:// で始まる URL ではありません'
+        return True, v
+    if type_ == 'ips':
+        if v == '':
+            return True, []                       # 「TRUSTED_PROXIES =」 は、どのプロキシも信用しない
+        if not isinstance(v, list) or len(v) > max_:
+            return False, 'IP アドレスの並びではありません'
+        out = []
+        for ip in v:
+            if not isinstance(ip, str):
+                return False, 'IP アドレスではない値があります'
+            try:
+                ipaddress.ip_address(ip.strip())
+            except ValueError:
+                return False, 'IP アドレスではない値があります'
+            out.append(ip.strip())
+        return True, out
+    return False, '未対応の型です'
+
+
+def _parse_ini_raw(text):
+    """INI の生の値を読む (展開はしない)。書き方の誤りがあれば None。
+    戻り値: {キー: 文字列 or [文字列]}。同じキーが複数あれば最後の値 (KEY[] は積む)。"""
+    raw = {}
+    for line in text.splitlines():
+        s = line.strip()
+        if s == '' or s.startswith(';') or s.startswith('#'):
+            continue
+        if s.startswith('[') or '=' not in s:
+            return None
+        k, _, v = s.partition('=')
+        k = k.strip()
+        v = v.strip()
+        if k == '':
+            return None
+        is_list = k.endswith('[]')
+        if is_list:
+            k = k[:-2].strip()
+        if v.startswith('"'):
+            end = v.find('"', 1)
+            if end > 0:
+                v = v[1:end]
+        else:
+            v = re.split(r'[ \t];', v, maxsplit=1)[0].strip()
+        if is_list:
+            prev = raw.get(k)
+            if isinstance(prev, list):
+                prev.append(v)
+            elif prev is None:
+                raw[k] = [v]
+            else:
+                raw[k] = [prev, v]
+        else:
+            raw[k] = v
+    return raw
+
+
+def config_load(file):
+    """config.ini を読み、検査を通った値だけを返す。戻り値: (値の dict, 無視した理由の list)"""
+    if not os.path.isfile(file):
+        return {}, []
+    try:
+        with open(file, 'r', encoding='utf-8') as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return {}, ['読み込めません (書き方の誤り)']
+    raw = _parse_ini_raw(text)
+    if raw is None:
+        return {}, ['読み込めません (書き方の誤り)']
+    schema = config_schema()
+    out = {}
+    errors = []
+    for k, v in raw.items():
+        if k not in schema:
+            errors.append(f'不明なキー: {k}')
+            continue
+        type_, _default, min_, max_ = schema[k]
+        ok, val = config_check(type_, v, min_, max_)
+        if ok:
+            out[k] = val
+        else:
+            errors.append(f'{k}: {val}')
+    return out, errors
+
+
+_cfg_values, _cfg_errors = config_load(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.ini'))
+for _e in _cfg_errors:
+    print(f'amezo: config.ini の {_e} (無視して、既定値を使います)', file=sys.stderr)
+if os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.php')):
+    print('amezo: config.php は読み込みません (実行される形式の設定は使いません)。config.ini に移してください', file=sys.stderr)
+for _k, _v in _cfg_values.items():
+    globals()[_k] = _v
+for _tmp_name in ('_cfg_values', '_cfg_errors', '_e', '_k', '_v'):
+    globals().pop(_tmp_name, None)
+del _tmp_name
 
 HEADER = "Content-type: text/html; charset=UTF-8\r\n\r\n"
 
@@ -147,16 +311,23 @@ def url_decode(s):
     return to_utf8(urllib.parse.unquote_to_bytes(s.replace(b'+', b' ')))
 
 
+def _is_ip(s):
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
+
+
 def client_ip():
     addr = os.environ.get('REMOTE_ADDR', '')
     if addr not in TRUSTED_PROXIES:
         return addr
-    ip_re = re.compile(r'^[0-9A-Fa-f:.]{2,45}$')
     cf = os.environ.get('HTTP_CF_CONNECTING_IP', '')
-    if cf and ip_re.match(cf):
+    if cf and _is_ip(cf):
         return cf
     xff = [p.strip() for p in os.environ.get('HTTP_X_FORWARDED_FOR', '').split(',')]
-    if xff and ip_re.match(xff[-1]):
+    if xff and _is_ip(xff[-1]):
         return xff[-1]
     return addr
 
@@ -353,7 +524,7 @@ def touch_lasttime(folder):
 
 
 def check_global_ip(ip):
-    """同じ接続元の新規スレッドを 180 秒止める。IP は保存せず、鍵つきハッシュで覚える。"""
+    """同じ接続元の新規スレッドを GLOBAL_WINDOW 秒止める。IP は保存せず、鍵つきハッシュで覚える。"""
     who = hmac.new(id_key(), (RL_CTX + ip_unit(ip)).encode('utf-8'), hashlib.sha256).hexdigest()[:24]
     try:
         fd = os.open('global.mem', os.O_RDWR | os.O_CREAT, 0o600)
@@ -365,10 +536,10 @@ def check_global_ip(ip):
         iplist = {}
         for line in f:
             parts = line.split()
-            if len(parts) == 2 and parts[1].isdigit() and now - int(parts[1]) < 180:
+            if len(parts) == 2 and parts[1].isdigit() and now - int(parts[1]) < GLOBAL_WINDOW:
                 iplist[parts[0]] = int(parts[1])
         if who in iplist:
-            remain = 180 - (now - iplist[who])
+            remain = GLOBAL_WINDOW - (now - iplist[who])
             error(f"あと {remain} 秒たってから投稿してください")
         iplist[who] = now
         f.seek(0)
@@ -377,9 +548,23 @@ def check_global_ip(ip):
             f.write(f"{k} {v}\n")
 
 
+def archived_path(folder, name):
+    """過去ログ (退避済みのスレッド) の実体のパス。name は 'o数字.html'。
+    平文があれば平文、無ければ .gz。どちらも無ければ None"""
+    p = f'./{folder}/{name}'
+    if os.path.isfile(p):
+        return p
+    return p + '.gz' if os.path.isfile(p + '.gz') else None
+
+
+def archived_exists(folder, res):
+    """この番号のスレッドが、過去ログとして (平文でも .gz でも) 残っているか"""
+    return bool(re.fullmatch(r'\d+', res)) and archived_path(folder, f'o{res}.html') is not None
+
+
 def thread_missing(folder, res, verb):
     """スレッドが見つからないとき。過去ログに退避済みなら、その旨を知らせる"""
-    if re.match(r'^\d+$', res) and os.path.exists(f'./{folder}/o{res}.html'):
+    if archived_exists(folder, res):
         error(f'このスレッドは過去ログになったため{verb}できません.')
     error('スレッドがありません.')
 
@@ -396,24 +581,284 @@ def redirect(folder, index_name):
     sys.exit(0)
 
 
-def url_link(m):
-    url = dsp = m.group(1)
-    url = url.replace('&amp;', '&')
-    return f'<a href="{url}" target="_blank" rel="noopener noreferrer nofollow">{dsp}</a>'
+def b64url_encode(b):
+    return base64.urlsafe_b64encode(b).decode('ascii').rstrip('=')
 
 
-def reply_form(res, links=''):
-    """レス用フォーム(1行で返す。スレッドファイルのパーサが行単位のため)"""
+def b64url_decode(s):
+    """base64url を bytes に戻す。文字種が違う・形が壊れていれば None"""
+    if not s or not re.fullmatch(r'[A-Za-z0-9_-]+', s):
+        return None
+    try:
+        return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+    except ValueError:
+        return None
+
+
+def url_is_valid(url):
+    """中継ページに渡してよい URL か (http/https、ホスト名は英数字か [ で始まる、使える文字は ASCII の URL 文字だけ)"""
+    if not url or len(url.encode('utf-8')) > URL_MAX_LEN:
+        return False
+    return bool(re.fullmatch(r"https?://[A-Za-z0-9\[][A-Za-z0-9\-._~:/?#\[\]@!$*+,;=%()'&]*", url))
+
+
+def jump_secret_key():
+    key = load_secret(JUMP_SECRET_FILE)
+    if not key:
+        error('中継用の鍵を保存できません.')
+    return key
+
+
+def jump_sign(url):
+    """URL の署名: HMAC-SHA256(中継用の秘密鍵, 'jump:' + URL) の先頭132bit"""
+    digest = hmac.new(jump_secret_key(), (JUMP_CTX + url).encode('utf-8'), hashlib.sha256).digest()
+    return b64url_encode(digest)[:JUMP_SIG_LEN]
+
+
+def jump_verify(url, sig):
+    return url_is_valid(url) and hmac.compare_digest(jump_sign(url), sig)
+
+
+def jump_href(url):
+    """スレッド HTML に書く中継リンクの href (属性用にエスケープ済み。板のフォルダの中から見た相対パス)"""
+    return '../jump.cgi?u=' + b64url_encode(url.encode('utf-8')) + '&amp;s=' + jump_sign(url)
+
+
+def linkify_urls(escaped, jump=None):
+    """エスケープ済みの本文から URL を探して、リンクにする。
+    - URL に使える ASCII の文字と、エスケープされた &amp; &#39; だけを URL とみなす
+      (直後の日本語、&gt; &quot; などのエスケープ、<br> は URL に含めない)
+    - 末尾の . , ; : ! ? ( と、対応のない ) ] は URL に含めない
+    - http:// か https:// で始まり、ホスト名の最初が英数字 (または [ ) のものだけ
+    jump (既定は JUMP_ENABLED) が True なら、リンク先は署名つきの中継ページ。表示する文字は元の URL のまま。
+    False なら直リンク。href はエスケープを戻してから属性用に正しくエスケープし直す (生の & を入れない)。"""
+    if jump is None:
+        jump = JUMP_ENABLED
+
+    def repl(m):
+        dsp = m.group(0)
+        tail = ''
+        while dsp:
+            if dsp.endswith('&amp;') or dsp.endswith('&#39;'):
+                cut = 5
+            else:
+                c = dsp[-1]
+                if c in '.,;:!?(':
+                    cut = 1
+                elif c == ')' and dsp.count(')') > dsp.count('('):
+                    cut = 1
+                elif c == ']' and dsp.count(']') > dsp.count('['):
+                    cut = 1
+                else:
+                    break
+            tail = dsp[-cut:] + tail
+            dsp = dsp[:-cut]
+        url = dsp.replace('&amp;', '&').replace('&#39;', "'")
+        if not url_is_valid(url):
+            return m.group(0)
+        href = jump_href(url) if jump else html_escape(url)
+        return f'<a href="{href}" target="_blank" rel="noopener noreferrer nofollow">{dsp}</a>' + tail
+
+    return re.sub(r"https?://(?:[A-Za-z0-9\-._~:/?#\[\]@!$*+,;=%()]|&amp;|&#39;)+", repl, escaped)
+
+
+def reply_form(res, links='', locked=False):
+    """レス用フォーム(1行で返す。スレッドファイルのパーサが行単位のため)。鍵つきスレッドは認証キーの欄が付く"""
     return (
         '<form method=post action="../amezo.cgi" class="post">'
         f'<input type=hidden name="res" value="{res}">'
         '<div class="row">投稿者 <input type=text name="name" size=20> '
         'メール <input type=text name="mail" size=20 maxlength=50></div>'
-        '<textarea name="comm" rows=4 cols=70 maxlength=400></textarea>'
+        + ('<div class="row">🔒 認証キー <input type=password name="key" size=32 autocomplete=off required>'
+           ' このスレッドは認証キーがないと書き込めません</div>' if locked else '')
+        + '<textarea name="comm" rows=4 cols=70 maxlength=400></textarea>'
         '<div class="row"><input type=submit value="↑へのレスカキコ"></div>'
         f'{links}'
         '</form>'
     )
+
+# ---- 認証キー (鍵つきスレッド): <板>/<スレ番号>.lock があれば、書き込みにキーが要る ----------
+
+def thread_is_locked(folder, res):
+    return os.path.isfile(f'./{folder}/{res}.lock')
+
+
+def base32_encode_bytes(b):
+    return base64.b32encode(b).decode('ascii').rstrip('=')
+
+
+def key_normalize(s):
+    """入力されたキーを正規の形 (大文字24文字) にそろえる。形が違えば None"""
+    c = re.sub(r'[^A-Za-z2-7]', '', s).upper()
+    return c if len(c) == 24 else None
+
+
+def key_display(canon):
+    return '-'.join(canon[i:i + 4] for i in range(0, len(canon), 4))
+
+
+def key_secret_key():
+    key = load_secret(KEY_SECRET_FILE)
+    if not key:
+        error('認証キー用の鍵を保存できません.')
+    return key
+
+
+def key_hash(canon):
+    return hmac.new(key_secret_key(), (KEY_CTX + canon).encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def _parse_key_row(line):
+    p = line.rstrip('\r\n').split('\t')
+    if len(p) != 6:
+        return None
+    m = re.match(r'-?\d+', p[4])
+    return {'id': p[0], 'label': p[1], 'hash': p[2], 'scope': p[3],
+            'created': int(m.group()) if m else 0, 'status': p[5]}
+
+
+def keys_load(folder):
+    """keys.txt の全行 (管理画面用。キーは板ごとに数が少ない前提)"""
+    rows = []
+    try:
+        with open(f'./{folder}/{KEYS_FILE}', 'r', encoding='utf-8') as f:
+            for line in f:
+                row = _parse_key_row(line)
+                if row is not None:
+                    rows.append(row)
+    except OSError:
+        pass
+    return rows
+
+
+def key_find_row(folder, kid):
+    """投稿のときの照合用: ID の行だけを、1行ずつ読んで探す"""
+    try:
+        with open(f'./{folder}/{KEYS_FILE}', 'r', encoding='utf-8') as f:
+            for line in f:
+                if line.startswith(kid + '\t'):
+                    return _parse_key_row(line)
+    except OSError:
+        pass
+    return None
+
+
+def key_verify(folder, res, input_key):
+    """キーがこのスレッドに書き込めるか。失効・範囲外・存在しない・形が違う、はどれも False (区別しない)"""
+    canon = key_normalize(input_key)
+    if canon is None:
+        return False
+    row = key_find_row(folder, canon[:4])
+    if row is None or row['status'] != 'active':
+        return False
+    if not hmac.compare_digest(row['hash'], key_hash(canon)):
+        return False
+    return row['scope'] == '*' or row['scope'] == res
+
+
+def keys_update(folder, fn):
+    """keys.txt を排他ロックして、fn(全行) の結果で書き直す (一時ファイル + rename)。失敗したら False"""
+    try:
+        lk = open(f'./{folder}/keys.lock', 'a+')
+    except OSError:
+        return False
+    with lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        rows = fn(keys_load(folder))
+        path = f'./{folder}/{KEYS_FILE}'
+        tmp = f'{path}.tmp{os.getpid()}'
+        ok = False
+        try:
+            old = os.umask(0o077)
+            try:
+                W = open(tmp, 'w', encoding='utf-8', newline='')
+            finally:
+                os.umask(old)
+            with W:
+                for r in rows:
+                    W.write('\t'.join([r['id'], r['label'], r['hash'], r['scope'], str(r['created']), r['status']]) + '\n')
+            os.replace(tmp, path)
+            ok = True
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        fcntl.flock(lk, fcntl.LOCK_UN)
+    return ok
+
+
+def key_issue(folder, label, scope):
+    """管理者がキーを発行する。戻り値: (ID, 表示用のキー) の組 (この1回しか見られない)。保存できなければ None"""
+    label = re.sub(r'[\x00-\x1f\x7f]', ' ', label).strip()
+    label = label[:40]
+    if label == '':
+        label = '(無題)'
+    if scope != '*' and not re.fullmatch(r'\d{1,20}', scope):
+        return None
+    result = {}
+
+    def fn(rows):
+        used = {r['id'] for r in rows}
+        while True:
+            canon = base32_encode_bytes(os.urandom(15))      # 120bit = 24文字。先頭4文字が ID
+            kid = canon[:4]
+            if kid not in used:
+                break
+        rows.append({'id': kid, 'label': label, 'hash': key_hash(canon), 'scope': scope,
+                     'created': int(time.time()), 'status': 'active'})
+        result['id'] = kid
+        result['display'] = key_display(canon)
+        return rows
+
+    if not keys_update(folder, fn):
+        return None
+    return result['id'], result['display']
+
+
+def key_revoke(folder, kid):
+    hit = [False]
+
+    def fn(rows):
+        for r in rows:
+            if r['id'] == kid and r['status'] == 'active':
+                r['status'] = 'revoked'
+                hit[0] = True
+        return rows
+
+    return keys_update(folder, fn) and hit[0]
+
+
+def thread_set_lock(folder, res, lock):
+    """スレッドに鍵をかける/外す。返信フォームの行を差し替え、印 (.lock) を作る/消す。
+    投稿側も同じスレッドのロックの中で .lock を確認するので、フォームと実際の状態がずれない。"""
+    path = f'./{folder}/{res}.html'
+    if not os.path.isfile(path):
+        return False
+    try:
+        W = open(path, 'r+b')
+    except OSError:
+        return False
+    with W:
+        fcntl.flock(W, fcntl.LOCK_EX)
+        data = W.read()
+        idx = data.rfind(b'\n<form')
+        footer = idx + 1 if idx >= 0 else len(data)
+        new = (reply_form(res, '', lock) + '</body></html>\n').encode('utf-8')
+        W.seek(footer)
+        W.write(new)
+        W.truncate()
+        W.flush()
+        lockfile = f'./{folder}/{res}.lock'
+        try:
+            if lock:
+                with open(lockfile, 'w'):
+                    pass
+            elif os.path.exists(lockfile):
+                os.unlink(lockfile)
+        except OSError:
+            return False
+    return True
 
 # ---- 表示処理 -----------------------------------------------------
 
@@ -434,35 +879,54 @@ def res_view(folder, form):
         thread_missing(folder, res, '表示')
 
     sys.stdout.write("Content-type: text/html; charset=UTF-8\r\n\r\n")
+    fol_tag = f'<input type="hidden" name="folder" value="{html.escape(folder, quote=True)}">'
+
+    def fixj(line):
+        # / 直下から出力するので、中継リンクの相対パスを直す
+        return line.replace('href="../jump.cgi?', 'href="jump.cgi?') if '../jump.cgi?' in line else line
+
+    def form_line(line):
+        # 返信フォームの行は、action を板のない位置に直し、folder を足して出す
+        return line.replace('action="../', 'action="').replace('</form>', f'{fol_tag}</form>')
+
     with open(file_path, 'r', encoding='utf-8') as rf:
         for line in rf:
-            line = line.replace('href="../style.css"', 'href="style.css"').replace('src="../hide.js"', 'src="hide.js"')
+            line = line.replace('href="../style.css"', 'href="style.css"').replace('src="../hide.js"', 'src="hide.js"').replace('href="../jump.cgi?', 'href="jump.cgi?')
             sys.stdout.write(line)
             if '<dl>' in line or '<dt>' in line:
                 break
 
+        matched = False
+        footer = None
         for line in rf:
+            if line.startswith('<form'):
+                footer = line
             m = re.search(r'<dt>(\d+)', line)
             if m and int(m.group(1)) >= from_idx:
-                sys.stdout.write(line)
+                sys.stdout.write(fixj(line))
+                matched = True
                 break
 
-        fol_tag = f'<input type="hidden" name="folder" value="{html.escape(folder, quote=True)}">'
+        if not matched and footer is not None:     # from が大きすぎても、返信フォームは出す
+            sys.stdout.write(form_line(footer))
+
         for line in rf:
-            if '</form>' in line:
-                line = line.replace('action="../', 'action="')
-                line = line.replace('</form>', f'{fol_tag}</form>')
-            sys.stdout.write(line)
+            sys.stdout.write(form_line(line) if '</form>' in line else fixj(line))
     sys.exit(0)
 
 # ---- 過去ログ一覧 -----------------------------------------------------
 
 def read_thread_title(path):
-    """スレッドのファイルの1行目から題名を取り出す (読めなければ '')"""
+    """スレッドのファイルの1行目から題名を取り出す (読めなければ '')。.gz の過去ログも読む"""
     try:
-        with open(path, 'r', encoding='utf-8') as rf:
-            m = re.search(r'<b>([^<]*)</b>', rf.readline())
-            return m.group(1) if m else ''
+        if path.endswith('.gz'):
+            with gzip_module.open(path, 'rb') as rf:
+                first = rf.readline().decode('utf-8', errors='replace')
+        else:
+            with open(path, 'r', encoding='utf-8') as rf:
+                first = rf.readline()
+        m = re.search(r'<b>([^<]*)</b>', first)
+        return m.group(1) if m else ''
     except OSError:
         return ''
 
@@ -478,10 +942,13 @@ def kako_list_size(folder):
 def append_kako_list(folder, items):
     """今回退避したスレッド [(更新時刻の文字列, 'o数字.html'), ...] の題名を kako.txt に追記する。
     退避は古いものから順に起きるので、追記すれば古い順のままになる。"""
+    buf = ''
+    for ts, name in sorted(items):
+        buf += f"{name}{KAKO_SEP}{read_thread_title(archived_path(folder, name) or f'./{folder}/{name}')}\n"
     try:
         with open(f"./{folder}/{KAKO_LIST}", 'a', encoding='utf-8', newline='') as W:
-            for ts, name in sorted(items):
-                W.write(f"{name}{KAKO_SEP}{read_thread_title(f'./{folder}/{name}')}\n")
+            fcntl.flock(W, fcntl.LOCK_EX)
+            W.write(buf)
         return True
     except OSError:
         return False
@@ -492,7 +959,7 @@ def rebuild_kako_list(folder, names):
     items = []
     for name in names:
         try:
-            mtime = int(os.path.getmtime(f"./{folder}/{name}"))
+            mtime = int(os.path.getmtime(archived_path(folder, name) or f"./{folder}/{name}"))
         except OSError:
             mtime = 0
         items.append((f"{mtime:011d}", name))
@@ -502,7 +969,7 @@ def rebuild_kako_list(folder, names):
     try:
         with open(tmp_path, 'w', encoding='utf-8', newline='') as W:
             for ts, name in items:
-                W.write(f"{name}{KAKO_SEP}{read_thread_title(f'./{folder}/{name}')}\n")
+                W.write(f"{name}{KAKO_SEP}{read_thread_title(archived_path(folder, name) or f'./{folder}/{name}')}\n")
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
         return True
@@ -514,19 +981,35 @@ def rebuild_kako_list(folder, names):
         return False
 
 
-def write_kako(folder, body_tag, title0, amezo_name, main_title_suffix, title):
-    """過去ログの一覧 板/kako.html を、kako.txt から作る (新しい退避が上)。
-    失敗しても投稿処理は止めない (一覧が古いままになるだけ)。"""
-    entries = []
+def reverse_lines(path):
+    """ファイルを末尾から1行ずつ返す (新しい順に読みたいが、全体をメモリに載せたくないとき用)"""
     try:
-        with open(f"./{folder}/{KAKO_LIST}", 'r', encoding='utf-8') as rf:
-            for line in rf:
-                name, sep, ttl = line.rstrip('\r\n').partition(KAKO_SEP)
-                if sep and re.match(r'^o\d+\.html$', name):    # 壊れた行は読み飛ばす
-                    entries.append((name, ttl))
+        fp = open(path, 'rb')
     except OSError:
         return
-    entries.reverse()
+    with fp:
+        fp.seek(0, os.SEEK_END)
+        pos = fp.tell()
+        carry = b''
+        while pos > 0:
+            n = min(65536, pos)
+            pos -= n
+            fp.seek(pos)
+            parts = (fp.read(n) + carry).split(b'\n')
+            carry = parts.pop(0)               # 欠けている先頭の行は、さらに前の塊とつなげる
+            for part in reversed(parts):
+                if part:
+                    yield part.decode('utf-8', errors='replace')
+        if carry:
+            yield carry.decode('utf-8', errors='replace')
+
+
+def write_kako(folder, body_tag, title0, amezo_name, main_title_suffix, title):
+    """過去ログの一覧 板/kako.html を、kako.txt から作る (新しい退避が上。末尾から少しずつ読む)。
+    失敗しても投稿処理は止めない (一覧が古いままになるだけ)。"""
+    list_path = f"./{folder}/{KAKO_LIST}"
+    if not os.path.isfile(list_path):
+        return
     kako_path = f"./{folder}/{KAKO_FILE}"
     tmp_path = f"{kako_path}.tmp{os.getpid()}"
     try:
@@ -542,7 +1025,12 @@ def write_kako(folder, body_tag, title0, amezo_name, main_title_suffix, title):
                 f'<div class="row links"><a href="./">板へ戻る</a></div>\n'
                 f'<font size=2>\n'
             )
-            for i, (name, ttl) in enumerate(entries, 1):
+            i = 0
+            for line in reverse_lines(list_path):     # 新しい退避が上。全部は読み込まない
+                name, sep, ttl = line.partition(KAKO_SEP)
+                if not sep or not re.fullmatch(r'o\d+\.html', name):    # 壊れた行は読み飛ばす
+                    continue
+                i += 1
                 W.write(f' {i}<a href="{name}">{ttl}</a>\n')
             W.write('</font>\n<hr></body></html>\n')
         os.chmod(tmp_path, 0o644)
@@ -557,36 +1045,57 @@ def write_kako(folder, body_tag, title0, amezo_name, main_title_suffix, title):
 
 # ---- ページ送り・スレッドの読み込み ------------------------------------------
 
-def pager_html(folder, page, total):
-    """ページ送り: ← 前の20件　1 2 [3] 4 5　次の20件 →  (ページが1つだけなら空)
-    2ページ目以降のリンクは CGI (amezo.cgi?folder=板&page=N) を通る。ページのファイルが古ければ作り直して案内する。"""
-    if total <= 1:
-        return ''
-    q = urllib.parse.quote(folder, safe='')
-
-    def link(p, label):
-        href = './' if p == 1 else f'../amezo.cgi?folder={q}&amp;page={p}'
-        return f'<a href="{href}">{label}</a>'
-
-    shown = sorted({1, total} | set(range(max(1, page - 3), min(total, page + 3) + 1)))
-    items = []
-    prev = 0
-    for p in shown:
-        if p - prev > 1:
-            items.append('…')
-        items.append(f'<b>{p}</b>' if p == page else link(p, str(p)))
-        prev = p
-    parts = []
-    if page > 1:
-        parts.append(link(page - 1, f'← 前の{PER_PAGE}件'))
-    parts.append(' '.join(items))
-    if page < total:
-        parts.append(link(page + 1, f'次の{PER_PAGE}件 →'))
-    return '<div class="row pager">' + '　'.join(parts) + '</div>\n'
+def count_threads(folder):
+    """表示中のスレッド数 (ファイル名を1つずつ見て数える。退避済みの大量のファイルがあっても溜めない)"""
+    n = 0
+    try:
+        entries = os.listdir(f'./{folder}')
+    except OSError:
+        return 0
+    for f in entries:
+        if f and '0' <= f[0] <= '9' and re.fullmatch(r'\d+\.html', f):
+            n += 1
+    return min(n, MAX_THREADS) if MAX_THREADS > 0 else n
 
 
 def total_pages(n_threads):
     return max(1, (n_threads + PER_PAGE - 1) // PER_PAGE)
+
+
+def page_clamp(folder, page):
+    """ページ番号を、実在するページ (1〜最後のページ) に直す。範囲外は最後のページ"""
+    if page <= 1:
+        return 1
+    return min(page, total_pages(count_threads(folder)))
+
+
+def pager_html(folder, page, total):
+    """ページ送りのリンク。1ページしか無いときは何も出さない。
+    10ページ以下なら全部の番号、11ページ以上なら 1・最後・現在の前後2つだけ出して、間は … にする。
+    2ページ目以降のリンクは CGI (amezo.cgi?folder=板&page=N) を通る。"""
+    if total <= 1:
+        return ''
+    q = urllib.parse.quote(folder, safe='')
+
+    def href(p):
+        return './' if p == 1 else f'../amezo.cgi?folder={q}&amp;page={p}'
+
+    nums = []
+    last = 0
+    for p in range(1, total + 1):
+        if total > 10 and p != 1 and p != total and abs(p - page) > 2:
+            continue
+        if last and p - last > 1:
+            nums.append('…')
+        nums.append(f'<b>[{p}]</b>' if p == page else f'<a href="{href(p)}">{p}</a>')
+        last = p
+    segments = []
+    if page > 1:
+        segments.append(f'<a href="{href(page - 1)}">← 前の{PER_PAGE}件</a>')
+    segments.append(' '.join(nums))
+    if page < total:
+        segments.append(f'<a href="{href(page + 1)}">次の{PER_PAGE}件 →</a>')
+    return '<div class="row links pager">' + '　'.join(segments) + '</div>\n'
 
 
 def scan_threads(folder, want_old=True):
@@ -594,6 +1103,7 @@ def scan_threads(folder, want_old=True):
     同じ秒のときはファイル名の新しい順 (並びを毎回同じにするため)。"""
     files = []
     old_names = []      # 退避済み (o数字.html) のファイル名。更新日時などは調べない
+    old_seen = set()
     try:
         for f_name in os.listdir(f"./{folder}"):
             if re.match(r'^\d+\.html$', f_name):
@@ -602,8 +1112,11 @@ def scan_threads(folder, want_old=True):
                 except OSError:
                     mtime = 0
                 files.append((f"{mtime:011d}", f_name))
-            elif want_old and re.match(r'^o\d+\.html$', f_name):
-                old_names.append(f_name)
+            elif want_old:
+                m_old = re.match(r'^(o\d+\.html)(?:\.gz)?$', f_name)   # 平文と gz が両方あっても1つ。.gz.tmp* は含まない
+                if m_old and m_old.group(1) not in old_seen:
+                    old_seen.add(m_old.group(1))
+                    old_names.append(m_old.group(1))
     except OSError:
         pass
     files.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -750,7 +1263,7 @@ def write_index_page(W, folder, page, total, files, v):
         links = (f'<div class="row links"><a href="{res_id}.html">レス全部を見る</a> '
                  f'{sub_tag}<a href="#top">上へ</a> <a href="./">リロード</a></div>')
 
-        W.write('</font></td></tr></table>\n' + reply_form(res_id, links) + '<hr>\n')
+        W.write('</font></td></tr></table>\n' + reply_form(res_id, links, thread_is_locked(folder, res_id)) + '<hr>\n')
 
     W.write(pager + '<hr></body></html>\n')
 
@@ -896,7 +1409,8 @@ def regen_index(folder, page=1, reload_flag=False, use_cache=True):
         return index_name, 'busy'
 
     # ディレクトリ走査してヘッドラインをソート生成
-    files, old_names = scan_threads(folder)
+    # 退避済みの名前は、過去ログ一覧を作り直すときだけ集める (何万本あっても普段は溜めない)
+    files, old_names = scan_threads(folder, want_old=(kako_list_size(folder) <= 0))
     retired_now = []    # 今回の再生成で新しく退避した [(更新時刻の文字列, 'o数字.html'), ...]
 
     # 古いスレッドを退避 (oスレッドID.html)
@@ -906,10 +1420,14 @@ def regen_index(folder, page=1, reload_flag=False, use_cache=True):
         for ts, f_name in files:
             n_thr += 1
             if n_thr > MAX_THREADS:
-                if not os.path.exists(f"./{folder}/o{f_name}"):
+                if not archived_exists(folder, f_name[:-5]):
                     try:
                         os.rename(f"./{folder}/{f_name}", f"./{folder}/o{f_name}")
                         retired_now.append((ts, f"o{f_name}"))
+                        try:
+                            os.unlink(f"./{folder}/{f_name[:-5]}.lock")   # 過去ログは書き込めないので、鍵の印は要らない
+                        except OSError:
+                            pass
                     except OSError:
                         pass
             else:
@@ -941,6 +1459,18 @@ def regen_index(folder, page=1, reload_flag=False, use_cache=True):
     if has_kako and (kako_changed or not os.path.exists(f"./{folder}/{KAKO_FILE}")):
         write_kako(folder, f'<body{bg_attr} bgcolor="{color}"{text_attr}>',
                    title0, amezo_name, main_title_suffix, title)
+
+    # 古い「次のページ」のファイルを掃除する
+    try:
+        for f_name in os.listdir(f"./{folder}"):
+            if re.fullmatch(r'index[0-9].*\.html', f_name):
+                try:
+                    if time.time() - os.path.getmtime(f"./{folder}/{f_name}") > 600:
+                        os.unlink(f"./{folder}/{f_name}")
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
     try:
         fcntl.flock(LK, fcntl.LOCK_UN)
@@ -1057,17 +1587,17 @@ def main():
     if 'sub' in form and len(form['sub']):
         res_view(folder, form)
 
-    # ページ指定: ページ送りのリンク (?page=N)。古いフォームの next (開始位置) も、ページに直して受け付ける
-    page = None
-    page_val = form.get('page', query_params.get('page'))
-    if page_val is not None:
-        page = int(page_val) if re.match(r'^\d{1,6}$', page_val) else 1
-    elif 'next' in form:
-        next_val = form['next']
-        if not re.match(r'^\d{1,6}$', next_val):
-            next_val = '1'
-        if int(next_val) >= 2:
-            page = (int(next_val) - 1) // PER_PAGE + 1
+    # ページ指定: ページ送りのリンク (?page=N)。POST でも GET でも受ける。実在するページにだけ飛ぶ (範囲外は最後のページ)。
+    # 古いフォームの next (開始位置) も、ページに直して受け付ける
+    page_raw = form['page'] if 'page' in form else query_params.get('page', '')
+    next_raw = form['next'] if 'next' in form else query_params.get('next', '')
+    if re.match(r'^\d{1,6}$', page_raw):
+        page = int(page_raw)
+    elif re.match(r'^\d{1,6}$', next_raw):
+        page = (max(1, int(next_raw)) - 1) // PER_PAGE + 1
+    else:
+        page = 1
+    page = page_clamp(folder, page)
 
     reload_flag = False
     if name == subj and name == comm:
@@ -1121,7 +1651,7 @@ def main():
         except OSError:
             pass
 
-    if page is None and not reload_flag:
+    if page == 1 and not reload_flag:
         # キャップ (cap.txt の名前とパスワードに一致したとき) は、管理者名の置き換えをしない
         cap_ok = is_cap(name, trip_pw)
 
@@ -1148,7 +1678,7 @@ def main():
         if subj:
             check_global_ip(ip)
 
-        comm = re.sub(r'(https?\:[\w\.\~\-\/\?\+\=\:\@\%\;\#\&]+)', url_link, comm)
+        comm = linkify_urls(comm)
         trip = ''
         if cap_ok:
             name += CAP_MARK
@@ -1172,7 +1702,7 @@ def main():
         if subj:
             for try_cnt in range(31):
                 file_path = f"./{folder}/{res}.html"
-                if not os.path.exists(f"./{folder}/x{res}.html") and not os.path.exists(f"./{folder}/o{res}.html"):
+                if not os.path.exists(f"./{folder}/x{res}.html") and not archived_exists(folder, res):
                     try:
                         fd = os.open(file_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
                         W = os.fdopen(fd, 'r+', encoding='utf-8')
@@ -1189,6 +1719,29 @@ def main():
                 thread_missing(folder, res, '返信')
 
         fcntl.flock(W, fcntl.LOCK_EX)
+        # 返信: ロックを待っているあいだに、過去ログの圧縮 (archive.py) がこのファイルの名前を消していたら (nlink = 0)、
+        # 書き込んでも、どこにも残らない。成功したように見せずに、エラーにする。
+        # (圧縮側は、消す直前に同じファイルの flock を取って確認するので、この確認と書き込みのあいだに消されることもない)
+        if not subj:
+            try:
+                nlink = os.fstat(W.fileno()).st_nlink
+            except OSError:
+                nlink = 1
+            if nlink == 0:
+                W.close()
+                thread_missing(folder, res, '返信')
+
+        # 鍵つきスレッド: 状態の確認からフォームの書き込みまで、同じロックの中でやる (管理者の鍵のかけ外しとずれない)
+        locked = not subj and thread_is_locked(folder, res)
+        if locked:
+            given = form.get('key', '')
+            if given == '':
+                W.close()
+                error('このスレッドは認証キーが必要です。ページを再読み込みして、認証キーの欄に入力してください。')
+            if not key_verify(folder, res, given):
+                W.close()
+                error('認証キーが正しくありません。')
+
         cnt = 0
         pos = 0
         prev = ""
@@ -1226,15 +1779,13 @@ def main():
         new_line = (f"{subj1}<dl><dt>{cnt}{subj2}投稿者：<font color=forestgreen><b>{name} </b></font>"
                     f"{meta}　投稿日：{date_str} ID:{post_id}</font><br><dd>{comm} </dl>\n")
         W.write(new_line)
-        W.write(reply_form(res) + '</body></html>\n')
+        W.write(reply_form(res, '', locked) + '</body></html>\n')
         W.truncate()
         W.flush()
         W.close()
         touch_lasttime(folder)
 
-    if page is not None:
-        reload_flag = True                      # ページを見るだけ (1ページ目も、直近なら作り直さない)
-    index_name, _ = regen_index(folder, page or 1, reload_flag)
+    index_name, _ = regen_index(folder, page, reload_flag)
     redirect(folder, index_name)
 
 
