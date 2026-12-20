@@ -1,0 +1,158 @@
+
+# amezo-python-port.patch を当てた状態に対して当てる追加パッチ (2026-12-20)
+# 前提: amezo-python HEAD 2807fde に amezo-python-port.patch を適用済みであること
+# 内容: PHP 版 (amezo-php) への揃え込み (style.css pager 行、壊れた鍵ファイルの扱い、
+#       jump.py の単引用符表記と不正ポートのホスト抽出) と、archive が Python 先行である旨の
+#       コメント修正、unit テスト追加
+# 使い方: git apply amezo-python-port-followup.patch
+#
+diff --git a/amezo.py b/amezo.py
+index 9526951..a70e2de 100644
+--- a/amezo.py
++++ b/amezo.py
+@@ -362,7 +362,9 @@ def load_secret(path):
+     """秘密鍵 (32バイト) をファイル path から読む。無ければ作る。トリップ用と ID 用で、別のファイルを使う。
+     同時に作られても、最初に置かれた鍵が全員に使われるよう os.link で置く。
+     os.link が使えない環境 (Google Drive のマウントなど) では、最終のファイルを直接作る。
+-    どうしても保存できないときは None (鍵が投稿のたびに変わってしまうので、使わせない)。"""
++    既にあるファイルが壊れているときは置き換えず、None を返して止める (PHP 版と同じ)。
++    勝手に新しい鍵にすると、投稿済みの中継リンクやトリップが黙って使えなくなるためで、
++    壊れたファイルは手で直せるよう残す。"""
+     def read_key():
+         try:
+             with open(path, 'r', encoding='ascii') as f:
+@@ -386,10 +388,12 @@ def load_secret(path):
+         try:
+             os.link(tmp, path)
+         except FileExistsError:
+-            other = read_key()
+-            if other:
+-                return other
+-            os.replace(tmp, path)      # 壊れた鍵ファイルは置き換える
++            for _ in range(20):        # 他のプロセスが書いている途中かもしれないので少し待つ
++                other = read_key()
++                if other:
++                    return other
++                time.sleep(0.05)
++            return None                # 壊れた鍵ファイルは置き換えずに止める (PHP 版と同じ)
+         except OSError:
+             # ハードリンクが使えない環境: 最終のファイルを直接 (既にあれば失敗する形で) 作る
+             try:
+@@ -400,7 +404,7 @@ def load_secret(path):
+                     other = read_key()
+                     if other:
+                         return other
+-                os.replace(tmp, path)  # 壊れたままなら置き換える
++                return None            # 壊れた鍵ファイルは置き換えずに止める (PHP 版と同じ)
+             else:
+                 with os.fdopen(fd, 'w', encoding='ascii') as w:
+                     w.write(data)
+diff --git a/archive.py b/archive.py
+index 454dab8..4948d3f 100644
+--- a/archive.py
++++ b/archive.py
+@@ -11,7 +11,7 @@
+ # 投稿側 (amezo.py) は、flock を取った直後に nlink を確認する。この2つが組になって、投稿の静かな消失を防ぐ。
+ # 安全の保証はこの構造が担う。--quiet (既定 ARCHIVE_QUIET_SECONDS) の待機は、無駄を減らす工夫にすぎない。
+ #
+-# archive.php の Python 移植。挙動・出力文言・終了コードは PHP 版に合わせる。
++# Python 版が先行した機能で、PHP 版 (amezo-php / amezo-php2) には対応物が無い (2026-12-20 確認)。
+ 
+ import sys
+ import os
+diff --git a/jump.py b/jump.py
+index dbda9a0..c2d0bdd 100644
+--- a/jump.py
++++ b/jump.py
+@@ -44,7 +44,9 @@ STYLE = (
+ 
+ 
+ def E(s):
+-    return amezo.html_escape(str(s))
++    # jump.php の htmlspecialchars(..., ENT_QUOTES, 'UTF-8') と同じ表記にする
++    # (単引用符は &#39; でなく &#039;。掲示板本体の html_escape は PHP 版 lib.php と同じ &#39;)
++    return amezo.html_escape(str(s)).replace('&#39;', '&#039;')
+ 
+ 
+ def jump_headers(nonce):
+@@ -114,9 +116,18 @@ def parse_host(url):
+     authority = authority.rsplit('@', 1)[-1]          # ユーザー情報は捨てる
+     if authority.startswith('['):                     # IPv6 は ] まで (括弧も含めて返す)
+         end = authority.find(']')
+-        host = authority[:end + 1] if end != -1 else authority
++        if end == -1:
++            return None
++        host, rest = authority[:end + 1], authority[end + 1:]
++        port = rest[1:] if rest.startswith(':') else None
++        if rest and port is None:
++            return None
+     else:
+-        host = authority.split(':', 1)[0]             # ポートは捨てる
++        host, sep, port = authority.partition(':')    # ポートは捨てる
++        if not sep:
++            port = None
++    if port is not None and not (port.isdigit() and int(port) <= 65535):
++        return None                                   # parse_url が読めない形 (不正なポート)
+     return host or None
+ 
+ 
+diff --git a/setup_expose.py b/setup_expose.py
+index 505bb92..6aee856 100644
+--- a/setup_expose.py
++++ b/setup_expose.py
+@@ -11,7 +11,8 @@
+ #     delpass.txt, global.mem, ng.txt, x〜.html (非表示スレッド), ソースなどは 404 になる
+ #   - 許可リスト判定の前に、不正な形のパス ('//' '%' '\' NUL '..' '.' の区間、'/' で始まらない形) は 400 で止める
+ #     (PHP 版 router.php と同じ。判定はデコードする前の生のパスで行う)
+-#   - 圧縮済みの過去ログ (o数字.html.gz) は、o数字.html の URL のまま配信する (中身は router.php の serve_archived と同じ)
++#   - 圧縮済みの過去ログ (o数字.html.gz) は、o数字.html の URL のまま配信する
++#     (archive.py と組の、Python 版が先行した機能。PHP 版 router.php には無い)
+ 
+ import argparse
+ import fcntl
+@@ -191,7 +192,7 @@ def is_malformed_path(raw_path):
+ 
+ 
+ def accepts_gzip(header):
+-    """Accept-Encoding が gzip を受け付けるか (gzip;q=0 は受け付けない。router.php の accepts_gzip と同じ)"""
++    """Accept-Encoding が gzip を受け付けるか (gzip;q=0 は受け付けない)"""
+     for tok in (header or "").split(","):
+         parts = [p.strip() for p in tok.split(";")]
+         if parts[0].lower() not in ("gzip", "x-gzip"):
+@@ -245,7 +246,7 @@ class MyCGIHandler(SimpleHTTPRequestHandler):
+         return gz
+ 
+     def serve_archived(self, gz, head_only=False):
+-        """o数字.html.gz を、o数字.html の URL のまま返す (router.php の serve_archived と同じ)。
++        """o数字.html.gz を、o数字.html の URL のまま返す (Python 版が先行した機能)。
+         gzip を受け付ける相手には圧縮のまま、受け付けない相手には展開して返す (zlib 相当の gzip は常に使えるので 406 は無い)"""
+         self.send_response(200)
+         self.send_header("Content-Type", "text/html; charset=UTF-8")
+diff --git a/style.css b/style.css
+index d8c180b..3ee6765 100644
+--- a/style.css
++++ b/style.css
+@@ -18,3 +18,4 @@ form.post .links a { margin-right: 0.8em; white-space: nowrap; }
+ .abone dd, .abone dt font { display: none; }
+ .abone dt::after { content: " あぼーん"; color: gray; }
+ .hidebtns a { font-size: x-small; margin-left: 0.4em; white-space: nowrap; }
++.pager a, .pager b { margin: 0 0.25em; }
+diff --git a/tests/unit_test.py b/tests/unit_test.py
+index b3028dc..17ba2dd 100644
+--- a/tests/unit_test.py
++++ b/tests/unit_test.py
+@@ -166,5 +166,14 @@ chk('client_ip: 壊れた転送 IP は信用しない', amezo.client_ip(), '127.
+ os.environ['HTTP_CF_CONNECTING_IP'] = '203.0.113.9'
+ chk('client_ip: 正しい転送 IP は使う', amezo.client_ip(), '203.0.113.9')
+ 
++# ---- 秘密鍵ファイル (PHP 版 load_secret と同じ扱い) ----
++with open('broken_secret.txt', 'w') as f:
++    f.write('not-a-key\n')
++chk('鍵: 壊れた鍵ファイルは置き換えず None', amezo.load_secret('broken_secret.txt'), None)
++chk('鍵: 壊れた鍵ファイルは残る', open('broken_secret.txt').read(), 'not-a-key\n')
++k1 = amezo.load_secret('new_secret.txt')
++chk('鍵: 無ければ作る (32バイト)', len(k1) if k1 else 0, 32)
++chk('鍵: 作った鍵を読み直せる', amezo.load_secret('new_secret.txt'), k1)
++
+ print(f'== OK {ok} / NG {ng}')
+ sys.exit(1 if ng else 0)

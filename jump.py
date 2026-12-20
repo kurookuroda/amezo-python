@@ -44,7 +44,9 @@ STYLE = (
 
 
 def E(s):
-    return amezo.html_escape(str(s))
+    # jump.php の htmlspecialchars(..., ENT_QUOTES, 'UTF-8') と同じ表記にする
+    # (単引用符は &#39; でなく &#039;。掲示板本体の html_escape は PHP 版 lib.php と同じ &#39;)
+    return amezo.html_escape(str(s)).replace('&#39;', '&#039;')
 
 
 def jump_headers(nonce):
@@ -114,9 +116,18 @@ def parse_host(url):
     authority = authority.rsplit('@', 1)[-1]          # ユーザー情報は捨てる
     if authority.startswith('['):                     # IPv6 は ] まで (括弧も含めて返す)
         end = authority.find(']')
-        host = authority[:end + 1] if end != -1 else authority
+        if end == -1:
+            return None
+        host, rest = authority[:end + 1], authority[end + 1:]
+        port = rest[1:] if rest.startswith(':') else None
+        if rest and port is None:
+            return None
     else:
-        host = authority.split(':', 1)[0]             # ポートは捨てる
+        host, sep, port = authority.partition(':')    # ポートは捨てる
+        if not sep:
+            port = None
+    if port is not None and not (port.isdigit() and int(port) <= 65535):
+        return None                                   # parse_url が読めない形 (不正なポート)
     return host or None
 
 

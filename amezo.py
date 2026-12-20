@@ -362,7 +362,9 @@ def load_secret(path):
     """秘密鍵 (32バイト) をファイル path から読む。無ければ作る。トリップ用と ID 用で、別のファイルを使う。
     同時に作られても、最初に置かれた鍵が全員に使われるよう os.link で置く。
     os.link が使えない環境 (Google Drive のマウントなど) では、最終のファイルを直接作る。
-    どうしても保存できないときは None (鍵が投稿のたびに変わってしまうので、使わせない)。"""
+    既にあるファイルが壊れているときは置き換えず、None を返して止める (PHP 版と同じ)。
+    勝手に新しい鍵にすると、投稿済みの中継リンクやトリップが黙って使えなくなるためで、
+    壊れたファイルは手で直せるよう残す。"""
     def read_key():
         try:
             with open(path, 'r', encoding='ascii') as f:
@@ -386,10 +388,12 @@ def load_secret(path):
         try:
             os.link(tmp, path)
         except FileExistsError:
-            other = read_key()
-            if other:
-                return other
-            os.replace(tmp, path)      # 壊れた鍵ファイルは置き換える
+            for _ in range(20):        # 他のプロセスが書いている途中かもしれないので少し待つ
+                other = read_key()
+                if other:
+                    return other
+                time.sleep(0.05)
+            return None                # 壊れた鍵ファイルは置き換えずに止める (PHP 版と同じ)
         except OSError:
             # ハードリンクが使えない環境: 最終のファイルを直接 (既にあれば失敗する形で) 作る
             try:
@@ -400,7 +404,7 @@ def load_secret(path):
                     other = read_key()
                     if other:
                         return other
-                os.replace(tmp, path)  # 壊れたままなら置き換える
+                return None            # 壊れた鍵ファイルは置き換えずに止める (PHP 版と同じ)
             else:
                 with os.fdopen(fd, 'w', encoding='ascii') as w:
                     w.write(data)

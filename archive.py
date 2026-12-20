@@ -11,7 +11,7 @@
 # 投稿側 (amezo.py) は、flock を取った直後に nlink を確認する。この2つが組になって、投稿の静かな消失を防ぐ。
 # 安全の保証はこの構造が担う。--quiet (既定 ARCHIVE_QUIET_SECONDS) の待機は、無駄を減らす工夫にすぎない。
 #
-# archive.php の Python 移植。挙動・出力文言・終了コードは PHP 版に合わせる。
+# Python 版が先行した機能で、PHP 版 (amezo-php / amezo-php2) には対応物が無い (2026-12-20 確認)。
 
 import sys
 import os

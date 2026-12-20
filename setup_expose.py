@@ -11,7 +11,8 @@
 #     delpass.txt, global.mem, ng.txt, x〜.html (非表示スレッド), ソースなどは 404 になる
 #   - 許可リスト判定の前に、不正な形のパス ('//' '%' '\' NUL '..' '.' の区間、'/' で始まらない形) は 400 で止める
 #     (PHP 版 router.php と同じ。判定はデコードする前の生のパスで行う)
-#   - 圧縮済みの過去ログ (o数字.html.gz) は、o数字.html の URL のまま配信する (中身は router.php の serve_archived と同じ)
+#   - 圧縮済みの過去ログ (o数字.html.gz) は、o数字.html の URL のまま配信する
+#     (archive.py と組の、Python 版が先行した機能。PHP 版 router.php には無い)
 
 import argparse
 import fcntl
@@ -191,7 +192,7 @@ def is_malformed_path(raw_path):
 
 
 def accepts_gzip(header):
-    """Accept-Encoding が gzip を受け付けるか (gzip;q=0 は受け付けない。router.php の accepts_gzip と同じ)"""
+    """Accept-Encoding が gzip を受け付けるか (gzip;q=0 は受け付けない)"""
     for tok in (header or "").split(","):
         parts = [p.strip() for p in tok.split(";")]
         if parts[0].lower() not in ("gzip", "x-gzip"):
@@ -245,7 +246,7 @@ class MyCGIHandler(SimpleHTTPRequestHandler):
         return gz
 
     def serve_archived(self, gz, head_only=False):
-        """o数字.html.gz を、o数字.html の URL のまま返す (router.php の serve_archived と同じ)。
+        """o数字.html.gz を、o数字.html の URL のまま返す (Python 版が先行した機能)。
         gzip を受け付ける相手には圧縮のまま、受け付けない相手には展開して返す (zlib 相当の gzip は常に使えるので 406 は無い)"""
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=UTF-8")

@@ -166,5 +166,14 @@ chk('client_ip: 壊れた転送 IP は信用しない', amezo.client_ip(), '127.
 os.environ['HTTP_CF_CONNECTING_IP'] = '203.0.113.9'
 chk('client_ip: 正しい転送 IP は使う', amezo.client_ip(), '203.0.113.9')
 
+# ---- 秘密鍵ファイル (PHP 版 load_secret と同じ扱い) ----
+with open('broken_secret.txt', 'w') as f:
+    f.write('not-a-key\n')
+chk('鍵: 壊れた鍵ファイルは置き換えず None', amezo.load_secret('broken_secret.txt'), None)
+chk('鍵: 壊れた鍵ファイルは残る', open('broken_secret.txt').read(), 'not-a-key\n')
+k1 = amezo.load_secret('new_secret.txt')
+chk('鍵: 無ければ作る (32バイト)', len(k1) if k1 else 0, 32)
+chk('鍵: 作った鍵を読み直せる', amezo.load_secret('new_secret.txt'), k1)
+
 print(f'== OK {ok} / NG {ng}')
 sys.exit(1 if ng else 0)
